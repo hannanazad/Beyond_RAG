@@ -49,10 +49,30 @@ instead of nothing.
 These results are SETTLED by the executor itself, from certificates already
 in the store. No verifier runs, so they are not operations run and add no
 wave to the synchronization depth.
+
+THREE WAYS TO RUN A PLAN (25 Nov 2026, the S4.4 test)
+------------------------------------------------------
+`execute(..., mode=...)`:
+
+    None (default)  as before: waves, and the operations of a wave run one
+                    after another, each seeing what the ones before it in
+                    the same wave added.
+    "network"       waves, and every operation of a wave sees the store as
+                    it was when the wave began (Eq 5's Gamma_t). Their
+                    results are added after the wave, in the plan's order.
+                    This is what running a wave's operations at the same
+                    time gives, so the time of a wave is the time of its
+                    slowest operation.
+    "sequential"    Sequential-Verify, run for real: the same operations,
+                    checkers and typed merges in one fixed line, one at a
+                    time, with no gating and no guards (`_run_one_by_one`).
+
+The seconds each operation takes are measured in every mode (op_seconds).
 """
 from __future__ import annotations
 
 import logging
+import time
 from dataclasses import dataclass, field, replace
 from itertools import product
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
@@ -287,6 +307,21 @@ class ExecutionTrace:
     # docstring). op id -> why. Neither is "skipped": each has a certificate.
     not_applicable: Dict[str, str] = field(default_factory=dict)
     undecided: Dict[str, str] = field(default_factory=dict)
+    # How the plan was run (see the module docstring), and the seconds each
+    # operation took, measured around its checker or merge (25 Nov 2026).
+    mode: str = "default"
+    op_seconds: Dict[str, float] = field(default_factory=dict)
+
+    def critical_path_seconds(self) -> float:
+        """S4.4: the time when every operation of a wave runs at the same
+        time -- the slowest operation of each wave, added up. In the one-by-one
+        line every wave is one operation, so this is the sum of all of them."""
+        return round(sum(max((self.op_seconds.get(o, 0.0) for o in w), default=0.0)
+                         for w in self.waves), 3)
+
+    def total_op_seconds(self) -> float:
+        """The time when the operations run one after another."""
+        return round(sum(self.op_seconds.values()), 3)
 
     @property
     def synchronization_depth(self) -> int:
@@ -457,17 +492,36 @@ def _settle(net: Network, store: CertificateStore, done: set,
             changed = True
 
 
+EXECUTION_MODES = (None, "network", "sequential")
+
+
+def _timed(o: Operation, store: CertificateStore, verifiers: Dict[str, Verifier],
+           threshold_fns: Optional[Dict[str, Callable]], trace: ExecutionTrace) -> Certificate:
+    """Run one operation and record how many seconds it took."""
+    t0 = time.perf_counter()
+    cert = (_run_merge(o, store, threshold_fns)
+            if o.merge is not None else _run_verifier(o, store, verifiers))
+    trace.op_seconds[o.id] = round(time.perf_counter() - t0, 3)
+    return cert
+
+
 def execute(net: Network,
             verifiers: Dict[str, Verifier],
             max_waves: int = 50,
-            threshold_fns: Optional[Dict[str, Callable]] = None) -> ExecutionTrace:
+            threshold_fns: Optional[Dict[str, Callable]] = None,
+            mode: Optional[str] = None) -> ExecutionTrace:
     """Run Nq to a terminal decision, or to exhaustion.
 
     `verifiers` maps a verifier name to a callable. A merge operation is run
     by the executor itself, never by a model: S3.2 makes merges typed
     precisely so the composition is not an LLM's free choice.
+
+    `mode`: None (as before), "network" or "sequential" -- see the module
+    docstring.
     """
-    trace = ExecutionTrace(problems=net.validate())
+    if mode not in EXECUTION_MODES:
+        raise ValueError(f"mode {mode!r}: use None, 'network' or 'sequential'")
+    trace = ExecutionTrace(problems=net.validate(), mode=mode or "default")
     if trace.problems:
         log.error("network rejected: %s", trace.problems)
         return trace
@@ -478,24 +532,35 @@ def execute(net: Network,
             store.add(state, cert)
 
     done: set = set()
-    for _ in range(max_waves):
+    if mode == "sequential":
+        _run_one_by_one(net, store, verifiers, threshold_fns, trace, done)
+    else:
+        for _ in range(max_waves):
+            _settle(net, store, done, trace)
+            if net.terminal and store.marked(net.terminal):
+                break
+            wave = enabled(net, store, done)
+            if not wave:
+                break
+            trace.waves.append([o.id for o in wave])
+            after_the_wave = []
+            for o in wave:                             # independent: order irrelevant
+                cert = _timed(o, store, verifiers, threshold_fns, trace)
+                if mode == "network":
+                    # every operation of this wave reads the store as the wave
+                    # began (Gamma_t), as if they all ran at the same time
+                    after_the_wave.append((o, cert))
+                    continue
+                store.add(o.produces, cert)
+                done.add(o.id)
+            for o, cert in after_the_wave:             # in the plan's order
+                store.add(o.produces, cert)
+                done.add(o.id)
+            if net.terminal and store.marked(net.terminal):
+                break
+        # one last pass: an item that does not feed the terminal may still be
+        # settled as not applicable, and must not be reported as never resolved
         _settle(net, store, done, trace)
-        if net.terminal and store.marked(net.terminal):
-            break
-        wave = enabled(net, store, done)
-        if not wave:
-            break
-        trace.waves.append([o.id for o in wave])
-        for o in wave:                                 # independent: order irrelevant
-            cert = (_run_merge(o, store, threshold_fns)
-                    if o.merge is not None else _run_verifier(o, store, verifiers))
-            store.add(o.produces, cert)
-            done.add(o.id)
-        if net.terminal and store.marked(net.terminal):
-            break
-    # one last pass: an item that does not feed the terminal may still be
-    # settled as not applicable, and must not be reported as never resolved
-    _settle(net, store, done, trace)
 
     for o in net.operations:
         if o.id not in done:
@@ -519,6 +584,29 @@ def execute(net: Network,
                         "states_marked": sorted(store.states())},
         )
     return trace
+
+
+def _run_one_by_one(net: Network, store: CertificateStore, verifiers: Dict[str, Verifier],
+                    threshold_fns: Optional[Dict[str, Callable]], trace: ExecutionTrace,
+                    done: set) -> None:
+    """Sequential-Verify (S4.4), with the real checkers.
+
+    The same operations, checkers and typed merges as the network; only the
+    way they are run differs. One fixed line, one operation at a time: every
+    check in the plan's order, then every merge in the plan's order -- the
+    order and rule of experiments.run_sequential. Nothing is gated: a step
+    runs when its turn comes, whether or not what it depends on has a result,
+    and no guard is read, so nothing is found not to apply. Each step sees
+    every result added before it. A merge with an input that has no result
+    comes out UNKNOWN (`_run_merge`). Each step is one wave, so the depth is
+    the number of steps."""
+    obligations = [o for o in net.operations if o.merge is None]
+    merges = [o for o in net.operations if o.merge is not None]
+    for o in obligations + merges:
+        trace.waves.append([o.id])
+        cert = _timed(o, store, verifiers, threshold_fns, trace)
+        store.add(o.produces, cert)
+        done.add(o.id)
 
 
 def _run_verifier(op: Operation, store: CertificateStore,

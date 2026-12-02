@@ -15,7 +15,7 @@
 #                $SCRATCH/vine/envs/retrieval/bin/python hprc/compare_plans.py NAME
 #   probe NAME   do servers started separately give the same reply? One job on
 #                4 GPUs (hprc/repeat_probe.py, with hprc/pin_tuning); the result
-#                is at the end of its log, and in parser_runs_faster/probe_NAME/
+#                is in the last lines of its log, and in parser_runs_faster/probe_NAME/
 #
 #   VINE_QUESTIONS=FILE bash hprc/run.sh ACCOUNT GPUS pages PAGES_FILE N [FROM]
 #   pages        the pages run: the evidence is everything VINE's store holds on the
@@ -24,6 +24,18 @@
 #                folder of its own. FROM: retrieval (default), parse or execute.
 #                The execute stage stops before any checker call if the plans hold
 #                more than VINE_MAX_CHECKS checks (default 2000, about $52).
+#
+#   VINE_QUESTIONS=FILE bash hprc/run.sh ACCOUNT 1 execute MODE
+#   MODE         network or sequential: the network / one-by-one test (S4.4).
+#                rerun: the plans run exactly as the plain execute stage runs them,
+#                but with a fresh reply cache and files of their own (2 Dec 2026).
+#                The execute stage only, on the plans already made: as a network
+#                (a wave's checks all see the results as the wave began) or one
+#                check at a time in one fixed line. Each mode has its own empty
+#                reply cache, exec file and result files, and its own job name
+#                and log (vine_execute_MODE_<job>.log). It waits for any VINE
+#                retrieval or execute job already queued (the vector store can be
+#                open in one job at a time), so both modes can be submitted at once.
 #
 #   retrieval : 1 A100, the retrieval check on 154 DEV cases (the gate) + Kq
 #   parse     : GPUS A100s, one parser server on each, the plans
@@ -39,6 +51,17 @@ REPEAT=""
 PROBE=""
 PAGES_FILE=""
 PAGES=""
+EXEC_MODE=""
+if [ "$FIRST" = execute ] && [ -n "${4:-}" ]; then
+    EXEC_MODE="$4"
+    case "$EXEC_MODE" in network|sequential|rerun) ;; *) echo "MODE must be network, sequential or rerun: bash hprc/run.sh ACCOUNT 1 execute network|sequential|rerun"; exit 1 ;; esac
+    [ -z "${5:-}" ] || { echo "too many arguments: bash hprc/run.sh ACCOUNT 1 execute network|sequential|rerun"; exit 1; }
+    [ -n "${VINE_QUESTIONS:-}" ] && [ -f "${VINE_QUESTIONS:-}" ] || { echo "set VINE_QUESTIONS to the questions file first"; exit 1; }
+    VINE_QUESTIONS="$(cd "$(dirname "$VINE_QUESTIONS")" && pwd)/$(basename "$VINE_QUESTIONS")"
+fi
+case "$FIRST" in
+    retrieval|parse) [ -z "${4:-}" ] || { echo "a 4th argument is only for: execute network|sequential|rerun, pages, repeat, probe"; exit 1; } ;;
+esac
 if [ "$FIRST" = pages ]; then
     PAGES_USAGE="usage: VINE_QUESTIONS=FILE bash hprc/run.sh ACCOUNT GPUS pages PAGES_FILE N [retrieval|parse|execute]"
     PAGES_FILE="${4:-}"
@@ -81,19 +104,22 @@ LOG="$VINE_HOME/logs"; mkdir -p "$LOG"
 # shell can never turn a normal run into a repeat run
 # (the pages run's settings too: empty for any other run)
 EXPORT="ALL,VINE_REPO=$REPO,VINE_QUESTIONS=${VINE_QUESTIONS:-},VINE_PAGES_FILE=$PAGES_FILE,VINE_PAGES=$PAGES"
+# (the network / one-by-one test's mode too: empty for any other run)
+EXPORT="$EXPORT,VINE_EXEC_MODE=$EXEC_MODE"
 EXPORT="$EXPORT,VINE_MAX_CHECKS=${VINE_MAX_CHECKS:-},VINE_REPEAT=$REPEAT,VINE_PROBE=$PROBE"
+NAME_TAG="${EXEC_MODE:+_$EXEC_MODE}"
 dep=()
 submit() {   # stage gpus cpus mem time
     local id
-    id=$(sbatch --parsable --account="$ACCT" --job-name="vine_$1" --export="$EXPORT,STAGE=$1" \
+    id=$(sbatch --parsable --account="$ACCT" --job-name="vine_$1$NAME_TAG" --export="$EXPORT,STAGE=$1" \
          --gres="gpu:a100:$2" --cpus-per-task="$3" --mem="$4G" --time="$5" \
-         --output="$LOG/vine_$1_%j.log" "${dep[@]}" hprc/vine_job.slurm)
+         --output="$LOG/vine_$1${NAME_TAG}_%j.log" "${dep[@]}" hprc/vine_job.slurm)
     if ! [[ "$id" =~ ^[0-9]+ ]]; then
         echo "  $1: Slurm did not return a job number. The job may still have been made (a 'Socket timed out'" >&2
         echo "  error can do that): look with  squeue -u $USER  before submitting again." >&2
         exit 1
     fi
-    echo "  $1: job $id  (log: $LOG/vine_$1_$id.log)" >&2
+    echo "  $1$NAME_TAG: job $id  (log: $LOG/vine_$1${NAME_TAG}_$id.log)" >&2
     dep=(--dependency="afterok:$id" --kill-on-invalid-dep=yes)
     echo "$id"
 }
@@ -106,7 +132,7 @@ if [ -n "$PROBE" ]; then
     echo
     echo "watch it   : squeue -u $USER"
     echo "read a log : tail -n 30 \$(ls -t $LOG/vine_probe_*.log | head -1)"
-    echo "the result is at the end of that log, after the line RESULT"
+    echo "the result is in the last lines of that log, after the line RESULT"
     exit 0
 fi
 if [ -n "$REPEAT" ]; then
@@ -123,6 +149,18 @@ if [ -n "$REPEAT" ]; then
 fi
 echo "submitting (account $ACCT, $NGPU GPUs for the parser), from the $FIRST stage:"
 [ -z "$PAGES_FILE" ] || echo "  pages run: the top $PAGES pages of each question in $PAGES_FILE"
+if [ -n "$EXEC_MODE" ]; then
+    echo "  execute mode $EXEC_MODE (fresh reply cache, own files), questions $VINE_QUESTIONS"
+    # the vector store (embedded Qdrant) can be open in one job at a time: wait for
+    # any VINE retrieval or execute job of this user that is queued or running
+    QUEUE=$(squeue -h -u "$USER" -o "%i %j" 2>/dev/null) || {
+        echo "could not read the queue (squeue failed): nothing submitted -- try again in a minute"; exit 1; }
+    WAIT=$(printf '%s\n' "$QUEUE" | awk '$2 ~ /^vine_(retrieval|execute)/ {print $1}' | paste -sd: -)
+    if [ -n "$WAIT" ]; then
+        echo "  it starts when job(s) $WAIT end: the vector store can be open in one job at a time"
+        dep=(--dependency="afterany:$WAIT")
+    fi
+fi
 started=0
 for st in retrieval parse execute; do
     [ "$st" = "$FIRST" ] && started=1
@@ -135,4 +173,4 @@ for st in retrieval parse execute; do
 done
 echo
 echo "watch them : squeue -u $USER"
-echo "read a log : tail -f $LOG/vine_<stage>_<job>.log"
+echo "read a log : tail -f $LOG/vine_<stage>${NAME_TAG}_<job>.log"

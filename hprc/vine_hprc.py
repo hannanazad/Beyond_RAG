@@ -32,6 +32,21 @@ chose for each question (VisRAG, compare40/visrag_retrieve.py), instead of Kq.
 Nothing else changes: the same parser, checkers and answer writer. Only the
 questions of VINE_QUESTIONS (the pages file has no DEV cases), in a run folder
 of its own (e2e_pagesN_...). See mrag/vine/page_evidence.py.
+
+The network / one-by-one test (VINE_EXEC_MODE=network or sequential, the
+execute stage only; S4.4, 25 Nov 2026): the same plans, checkers and answer
+writer, run as a network (`execute(mode="network")`) or as one fixed line
+(`mode="sequential"`). Each mode starts with its own empty reply cache
+(checker_cache_MODE_COMMIT), so every reply is a new call and every time is
+measured, and keeps its own exec file and result files (MODE in the names).
+Every record gets the seconds of each operation, their sum, and the critical
+path (the slowest operation of each wave, added up).
+
+The re-run (VINE_EXEC_MODE=rerun, the execute stage only; 2 Dec 2026): the same
+plans run exactly as the plain execute stage runs them (`execute(mode=None)`),
+but with its own empty reply cache (checker_cache_rerun_COMMIT), exec file and
+result files (rerun in the names), and the seconds of each operation. Two runs
+of the same plans then show how much the result moves by chance alone.
 """
 from __future__ import annotations
 
@@ -699,9 +714,22 @@ def stage_execute(R: Run) -> int:
     from mrag.vine.answer import answer as write_answer
     from mrag.vine.model_verifiers import READING_RULES, LOOKUP_RULES, MAX_REASKS, _contract
 
+    # the network / one-by-one test: "" is the execute stage as before
+    mode = os.environ.get("VINE_EXEC_MODE", "").strip()
+    assert mode in ("", "network", "sequential", "rerun"), \
+        f"VINE_EXEC_MODE={mode!r}: use network, sequential or rerun, or leave it empty"
+    assert not (mode and R.pages), "the network / one-by-one test runs on VINE's own evidence, not a pages run"
+    tag = f"_{mode}" if mode else ""
+
     records = vr.load_json(R.plans_file, {})
     no_plan = [q for q in R.questions if q not in records]
     assert not no_plan, f"no plan yet for {no_plan[:5]} -- the parse stage has not finished"
+    fingerprint = ""
+    if mode:
+        # the same plans in both modes: the fingerprint of every question's plan
+        specs = json.dumps({q: records[q].get("spec") for q in sorted(R.questions)}, sort_keys=True)
+        fingerprint = hashlib.sha256(specs.encode()).hexdigest()[:12]
+        say(f"MODE {mode}: plans fingerprint {fingerprint} ({len(R.questions)} questions)")
     if R.pages:
         # the pages run shows the parser far more provisions; stop before the API if the
         # plans grew past what was agreed (VINE_MAX_CHECKS, default 2000: about $52)
@@ -721,13 +749,18 @@ def stage_execute(R: Run) -> int:
     retriever, kg = pipeline.retriever, pipeline.kg
     table_list = list(table_data.load(Path(CFG.tables_jsonl)))
 
+    # a test mode starts with its own empty cache: no reply from any other run is reused
+    cache_dir = R.runs / (f"checker_cache{tag}_{R.commit}" if mode else "checker_cache")
+    if mode:
+        say(f"MODE {mode}: reply cache {cache_dir.name} "
+            f"({sum(1 for _ in cache_dir.rglob('*') if _.is_file()) if cache_dir.is_dir() else 0} files in it now)")
     ask0 = ac.make_ask_anthropic(CHECKER_MODEL, effort=CHECKER_EFFORT, max_tokens=CHECKER_MAX_TOKENS,
-                                 cache_dir=str(R.runs / "checker_cache"))
+                                 cache_dir=str(cache_dir))
     reply = ask0('Reply with this JSON object and nothing else: {"ok": true}', [])
     say("text probe  :", repr(reply[:80]), "|", ask0.last["finish_reason"], "|", ask0.last["model"])
     assert '"ok"' in reply, "the API answered, but not with the JSON asked for"
     fig = kg.figure("Figure 2B-1")
-    assert fig, "Figure 2B-1 is not in the graph"
+    assert fig, "the graph has no Figure 2B-1"
     img = kg.g.nodes[fig].get("image_path") or (kg.g.nodes[fig].get("image_paths") or [""])[0]
     assert os.path.exists(img), f"the figure image is not on disk: {img}"
     say("figure file :", img)
@@ -754,7 +787,7 @@ def stage_execute(R: Run) -> int:
     model_options = {"use_pointers": True, "max_pointed_chunks": 8, "max_images": MAX_IMAGES,
                      "labels": True, "use_lookups": True, "max_lookups": 12,
                      "named_exceptions": True, "max_named_exceptions": 6}
-    exec_file = R.run_dir / f"exec_{R.commit}.json"
+    exec_file = R.run_dir / f"exec_{R.commit}{tag}.json"
     manifest = {"commit": R.commit, "plans_file": str(R.plans_file), "instructions_sha256": R.instructions_sha,
                 "checker_model": CHECKER_MODEL, "checker_effort": CHECKER_EFFORT,
                 "checker_max_tokens": CHECKER_MAX_TOKENS, "checker_temperature": "not settable (model default)",
@@ -770,7 +803,9 @@ def stage_execute(R: Run) -> int:
                 "answer_writer": CHECKER_MODEL,
                 "evidence": R.settings if R.pages else "Kq (VINE's own retrieval)",
                 "machine": "FASTER", "slurm_job": R.job}
-    vr.save_json(R.run_dir / f"exec_manifest_{R.commit}.json", manifest)
+    if mode:
+        manifest.update({"exec_mode": mode, "checker_cache": cache_dir.name, "plans_fingerprint": fingerprint})
+    vr.save_json(R.run_dir / f"exec_manifest_{R.commit}{tag}.json", manifest)
 
     def run_case(qid: str) -> dict:
         q = R.questions[qid]
@@ -778,17 +813,29 @@ def stage_execute(R: Run) -> int:
         n0 = len(ask0.calls)
         t0 = time.time()
         if plan["net"] is None or plan["problems"]:
-            return ec.make_exec_record(qid, q, plan["spec"], plan["net"], None, None, [], 0.0, None)
+            rec = ec.make_exec_record(qid, q, plan["spec"], plan["net"], None, None, [], 0.0, None)
+            if mode:
+                rec["exec_mode"] = mode
+            return rec
         verifiers = build_verifiers(tables=table_list, kg=kg, retriever=retriever, ask=ask0,
                                     query=q, hand_over=True, model_options=model_options)
-        trace = execute(plan["net"], verifiers)
+        # rerun: exactly as the plain stage runs a plan (no mode); only the cache and files differ
+        trace = execute(plan["net"], verifiers, mode=None if mode in ("", "rerun") else mode)
+        t1 = time.time()
         # Eq 6: a = f_LM(q, C*, Pi_q). The decision, citations and confidence
         # come from the certificates; the model only writes the prose, and if
         # it fails the composed text stands.
         answer = write_answer(q, plan["net"], trace, verbalize=ask0)
+        t2 = time.time()
         rec = ec.make_exec_record(qid, q, plan["spec"], plan["net"], trace, answer,
                                   ask0.calls[n0:], time.time() - t0, None)
         rec["cost_usd"] = ac.cost_usd(ask0.calls[n0:], CHECKER_MODEL)
+        if mode:
+            rec.update({"exec_mode": mode, "op_seconds": dict(trace.op_seconds),
+                        "ops_seconds_sum": trace.total_op_seconds(),
+                        "critical_path_seconds": trace.critical_path_seconds(),
+                        "answer_seconds": round(t2 - t1, 3),
+                        "calls_from_cache": sum(1 for c in ask0.calls[n0:] if c.get("cached"))})
         return rec
 
     done = {r["case_id"]: r for r in vr.load_json(exec_file, {}).get("records", [])
@@ -803,14 +850,17 @@ def stage_execute(R: Run) -> int:
         except Exception as e:                                   # noqa: BLE001
             r = {"case_id": qid, "question": R.questions[qid], "spec": records[qid].get("spec"),
                  "certificates": [], "waves": [], "terminal": None, "answer": None, "calls": [],
-                 "seconds": 0.0, "error": repr(e)}
+                 "seconds": 0.0, "error": repr(e), **({"exec_mode": mode} if mode else {})}
         done[qid] = r
         vr.save_json(exec_file, {"manifest": manifest, "records": [done[q] for q in R.questions if q in done]})
         who = "DEV" if qid in R.case else R.set_name
         say(f"  {i:2d}/{len(todo)} {who:6s} {qid:26s} decision {str(r.get('terminal')):8s} "
             f"checks {sum(1 for x in r['certificates'] if x['kind'] == 'check'):2d} "
             f"lookups {sum(len(x.get('lookups') or []) for x in r['certificates']):3d} "
-            f"| {r['seconds']:5.0f}s | ${r.get('cost_usd', 0):.3f}" + (f" | ERROR {r['error']}" if r.get("error") else ""))
+            f"| {r['seconds']:5.0f}s | ${r.get('cost_usd', 0):.3f}"
+            + (f" | steps {len(r.get('waves') or [])} sum {r['ops_seconds_sum']:.0f}s "
+               f"path {r['critical_path_seconds']:.0f}s" if "critical_path_seconds" in r else "")
+            + (f" | ERROR {r['error']}" if r.get("error") else ""))
 
     dev_exec = [done[q] for q in R.dev_ids]
     if dev_exec:
@@ -830,9 +880,9 @@ def stage_execute(R: Run) -> int:
     say(f"=== {R.set_name} questions: {len(other)} ===")
     vr.print_answers(other)
     stamp = time.strftime("%Y%m%d_%H%M")
-    answers_file = R.run_dir / f"answers_{R.set_name}_{stamp}.txt"
+    answers_file = R.run_dir / f"answers_{R.set_name}{tag}_{stamp}.txt"
     answers_file.write_text("\n".join(vr.answer_line(r) for r in other) + "\n")
-    result_file = R.run_dir / f"vine_run_{stamp}.json"
+    result_file = R.run_dir / f"vine_run{tag}_{stamp}.json"
     check_file = Path(CFG.base_dir) / "retrieval_dev_results_faster" / f"retrieval_check_r{R.retr_commit}_s{R.store_tag}.json"
     vr.save_json(result_file, {
         "commit": R.commit, "retrieval_commit": R.retr_commit, "store": R.store_tag,
@@ -840,6 +890,7 @@ def stage_execute(R: Run) -> int:
         "retrieval_check": ({"file": check_file.name, "gate": vr.load_json(check_file, {}).get("gate")}
                             if not R.pages else "none: the pages were chosen by the other retriever"),
         "parse_manifest": vr.load_json(R.run_dir / "parse_manifest.json", {}), "exec_manifest": manifest,
+        **({"exec_mode": mode} if mode else {}),
         "plans": {q: records[q] for q in R.questions}, "executions": {q: done[q] for q in R.questions}})
     say("\nsaved ->", answers_file)
     say("saved ->", result_file)
@@ -892,6 +943,9 @@ def main() -> int:
     if bool(R.probe) != (args.stage == "probe"):
         say("STOPPED: the probe stage runs with VINE_PROBE set, and only then -- "
             "submit it with: bash hprc/run.sh ACCOUNT 4 probe NAME")
+        return 2
+    if os.environ.get("VINE_EXEC_MODE", "").strip() and args.stage != "execute":
+        say(f"STOPPED: VINE_EXEC_MODE is for the execute stage only, not {args.stage}")
         return 2
     return {"retrieval": stage_retrieval, "parse": stage_parse, "execute": stage_execute,
             "probe": stage_probe}[args.stage](R)
