@@ -37,6 +37,19 @@
 #                retrieval or execute job already queued (the vector store can be
 #                open in one job at a time), so both modes can be submitted at once.
 #
+#   VINE_QUESTIONS=FILE bash hprc/run.sh ACCOUNT GPUS replan NAME ID:ID:... [FROM]
+#   replan       the re-plan (2 Dec 2026): the given questions of FILE only (no DEV),
+#                planned again with more room for the parser's output (a window of
+#                up to 131,072 tokens, at least 98,304; output limit the window minus
+#                21,504, with no 49,152 cap; a resumed re-plan asks for the window its
+#                first job got), into parser_runs_faster/replan_NAME/ with its own model
+#                cache, plans and checker cache; then the plain execute stage on those
+#                plans. FROM: parse (default) or execute; never retrieval (the shared
+#                Kq is only read). The execute job also waits for any VINE retrieval
+#                or execute job already queued (the vector store), and stops before any
+#                checker call if the plans hold more than VINE_MAX_CHECKS checks
+#                (default 600 here, about $16). Logs: vine_<stage>_replan_<job>.log
+#
 #   retrieval : 1 A100, the retrieval check on 154 DEV cases (the gate) + Kq
 #   parse     : GPUS A100s, one parser server on each, the plans
 #   execute   : 1 A100, the checkers (Anthropic API) + the answers
@@ -52,6 +65,8 @@ PROBE=""
 PAGES_FILE=""
 PAGES=""
 EXEC_MODE=""
+REPLAN=""
+REPLAN_IDS=""
 if [ "$FIRST" = execute ] && [ -n "${4:-}" ]; then
     EXEC_MODE="$4"
     case "$EXEC_MODE" in network|sequential|rerun) ;; *) echo "MODE must be network, sequential or rerun: bash hprc/run.sh ACCOUNT 1 execute network|sequential|rerun"; exit 1 ;; esac
@@ -85,6 +100,20 @@ if [ "$FIRST" = repeat ]; then
     [[ "$REPEAT" =~ ^[A-Za-z0-9_-]{1,40}$ ]] || { echo "usage: bash hprc/run.sh ACCOUNT GPUS repeat NAME   (NAME: letters, digits, - and _ only)"; exit 1; }
     [ -z "${VINE_QUESTIONS:-}" ] || { echo "a repeat run makes the DEV plans only -- unset VINE_QUESTIONS first"; exit 1; }
 fi
+if [ "$FIRST" = replan ]; then
+    REPLAN_USAGE="usage: VINE_QUESTIONS=FILE bash hprc/run.sh ACCOUNT GPUS replan NAME ID:ID:... [parse|execute]"
+    REPLAN="${4:-}"
+    REPLAN_IDS="${5:-}"
+    FIRST="${6:-parse}"
+    [ -z "${7:-}" ] || { echo "too many arguments"; echo "$REPLAN_USAGE"; exit 1; }
+    [[ "$REPLAN" =~ ^[A-Za-z0-9_-]{1,40}$ ]] || { echo "NAME: letters, digits, - and _ only"; echo "$REPLAN_USAGE"; exit 1; }
+    REPLAN_IDS="${REPLAN_IDS//,/:}"          # sbatch --export splits at commas, so the ids are joined by ':'
+    [[ "$REPLAN_IDS" =~ ^[A-Za-z0-9_-]+(:[A-Za-z0-9_-]+)*$ ]] || { echo "the question ids, joined by ':' (for example VQ025:VQ026)"; echo "$REPLAN_USAGE"; exit 1; }
+    case "$FIRST" in parse|execute) ;; *) echo "FROM must be parse or execute (a re-plan never runs the retrieval stage)"; echo "$REPLAN_USAGE"; exit 1 ;; esac
+    [ -n "${VINE_QUESTIONS:-}" ] && [ -f "${VINE_QUESTIONS:-}" ] || { echo "set VINE_QUESTIONS to the questions file first"; echo "$REPLAN_USAGE"; exit 1; }
+    VINE_QUESTIONS="$(cd "$(dirname "$VINE_QUESTIONS")" && pwd)/$(basename "$VINE_QUESTIONS")"
+    [[ "${VINE_MAX_CHECKS:-600}" =~ ^[0-9]+$ ]] || { echo "VINE_MAX_CHECKS must be a whole number"; exit 1; }
+fi
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 source "$REPO/hprc/env.sh"
 
@@ -104,10 +133,13 @@ LOG="$VINE_HOME/logs"; mkdir -p "$LOG"
 # shell can never turn a normal run into a repeat run
 # (the pages run's settings too: empty for any other run)
 EXPORT="ALL,VINE_REPO=$REPO,VINE_QUESTIONS=${VINE_QUESTIONS:-},VINE_PAGES_FILE=$PAGES_FILE,VINE_PAGES=$PAGES"
+# (the re-plan's name and question ids too: empty for any other run)
+EXPORT="$EXPORT,VINE_REPLAN=$REPLAN,VINE_REPLAN_IDS=$REPLAN_IDS"
 # (the network / one-by-one test's mode too: empty for any other run)
 EXPORT="$EXPORT,VINE_EXEC_MODE=$EXEC_MODE"
 EXPORT="$EXPORT,VINE_MAX_CHECKS=${VINE_MAX_CHECKS:-},VINE_REPEAT=$REPEAT,VINE_PROBE=$PROBE"
 NAME_TAG="${EXEC_MODE:+_$EXEC_MODE}"
+[ -z "$REPLAN" ] || NAME_TAG="_replan"
 dep=()
 submit() {   # stage gpus cpus mem time
     local id
@@ -161,6 +193,20 @@ if [ -n "$EXEC_MODE" ]; then
         dep=(--dependency="afterany:$WAIT")
     fi
 fi
+EXEC_WAIT=""
+if [ -n "$REPLAN" ]; then
+    echo "  re-plan '$REPLAN': questions ${REPLAN_IDS//:/ } of $VINE_QUESTIONS"
+    echo "  into $MRAG_BASE_DIR/parser_runs_faster/replan_$REPLAN"
+    [ ! -d "$MRAG_BASE_DIR/parser_runs_faster/replan_$REPLAN" ] || \
+        echo "  note: replan_$REPLAN already exists -- the jobs carry on in it. For a new re-plan, use a new NAME."
+    # the execute job opens the vector store (embedded Qdrant), which one job at a time
+    # can open: it also waits for any VINE retrieval or execute job queued or running now
+    QUEUE=$(squeue -h -u "$USER" -o "%i %j" 2>/dev/null) || {
+        echo "could not read the queue (squeue failed): nothing submitted -- try again in a minute"; exit 1; }
+    EXEC_WAIT=$(printf '%s\n' "$QUEUE" | awk '$2 ~ /^vine_(retrieval|execute)/ {print $1}' | paste -sd: -)
+    [ -z "$EXEC_WAIT" ] || echo "  the execute job starts only when job(s) $EXEC_WAIT end: the vector store can be open in one job at a time"
+    echo "  the execute job stops before any checker call if the plans hold more than ${VINE_MAX_CHECKS:-600} checks (VINE_MAX_CHECKS)"
+fi
 started=0
 for st in retrieval parse execute; do
     [ "$st" = "$FIRST" ] && started=1
@@ -168,7 +214,12 @@ for st in retrieval parse execute; do
     case "$st" in
         retrieval) submit retrieval 1 8 64 03:00:00 >/dev/null ;;
         parse)     submit parse "$NGPU" "$CPUS" "$MEM" 24:00:00 >/dev/null ;;
-        execute)   submit execute 1 8 64 10:00:00 >/dev/null ;;
+        execute)
+            if [ -n "$EXEC_WAIT" ]; then
+                if [ "${#dep[@]}" -gt 0 ]; then dep=("${dep[0]},afterany:$EXEC_WAIT" --kill-on-invalid-dep=yes)
+                else dep=(--dependency="afterany:$EXEC_WAIT"); fi
+            fi
+            submit execute 1 8 64 10:00:00 >/dev/null ;;
     esac
 done
 echo

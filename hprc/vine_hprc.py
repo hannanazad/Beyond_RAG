@@ -42,6 +42,20 @@ measured, and keeps its own exec file and result files (MODE in the names).
 Every record gets the seconds of each operation, their sum, and the critical
 path (the slowest operation of each wave, added up).
 
+The re-plan (VINE_REPLAN=NAME with VINE_REPLAN_IDS=id:id:..., 2 Dec 2026): the
+given questions of VINE_QUESTIONS only (no DEV), planned again with more room for
+the parser's output, in a folder of its own (parser_runs_faster/replan_NAME/, so
+its own model cache, plans.json and checker cache), from the shared Kq file. The
+parser servers ask for a window of REPLAN_SERVER["max_model_len"] tokens (at least
+"min_model_len") and the output limit is the same rule as before without the cap of
+49,152: the window minus 21,504 (and, as always, cut for a longer prompt so prompt +
+output fit: BudgetedAsk). A reply may take up to REPLAN_HTTP_TIMEOUT seconds (not
+3,600). A resumed re-plan asks for exactly the window its first job got (from the
+folder's parse_manifest.json), so the output limit, and the reply cache's keys, stay
+the same. Everything else as in a normal parse. Then the plain
+execute stage runs those plans in that folder; it stops before any checker call if
+the new plans hold more than VINE_MAX_CHECKS checks (default 600 here, about $16).
+
 The re-run (VINE_EXEC_MODE=rerun, the execute stage only; 2 Dec 2026): the same
 plans run exactly as the plain execute stage runs them (`execute(mode=None)`),
 but with its own empty reply cache (checker_cache_rerun_COMMIT), exec file and
@@ -137,6 +151,19 @@ class Run:
         # the pages run: the evidence is the pages another retriever chose (page_evidence.py)
         self.pages_file = os.environ.get("VINE_PAGES_FILE", "").strip()
         self.pages = None
+        # the re-plan: the given questions only, planned again with more room, own folder
+        self.replan = os.environ.get("VINE_REPLAN", "").strip()
+        replan_ids = [x.strip() for x in re.split(r"[:,]", os.environ.get("VINE_REPLAN_IDS", "")) if x.strip()]
+        if self.replan:
+            assert re.fullmatch(r"[A-Za-z0-9_-]{1,40}", self.replan), \
+                f"VINE_REPLAN={self.replan!r}: use letters, digits, - and _ only"
+            assert qfile, "a re-plan takes its questions from VINE_QUESTIONS -- set it"
+            assert not (self.repeat or self.probe or self.pages_file), \
+                "a re-plan is not a repeat run, a probe or a pages run -- unset those"
+            assert replan_ids, "VINE_REPLAN_IDS is empty: give the question ids to plan again"
+            assert len(set(replan_ids)) == len(replan_ids), "VINE_REPLAN_IDS names a question twice"
+        else:
+            assert not replan_ids, "VINE_REPLAN_IDS is set but VINE_REPLAN is not"
         if self.pages_file:
             k = os.environ.get("VINE_PAGES", "").strip()
             assert re.fullmatch(r"[1-9][0-9]?", k), f"VINE_PAGES={k!r}: give the pages per question, 1 to 99"
@@ -158,6 +185,11 @@ class Run:
             self.answer_set, self.set_name = json.loads(Path(qfile).read_text()), "sealed"
         else:
             self.answer_set, self.set_name = sample_questions(), "sample"
+        if self.replan:
+            missing = [q for q in replan_ids if q not in self.answer_set]
+            assert not missing, f"VINE_REPLAN_IDS: {missing} are not in {qfile}"
+            self.answer_set = {q: self.answer_set[q] for q in replan_ids}
+            self.set_name, self.dev = "replanned", []
         self.questions = {**{c["case_id"]: c["text"] for c in self.dev}, **self.answer_set}
         self.dev_ids = [c["case_id"] for c in self.dev]
         self.case = {c["case_id"]: c for c in self.dev}
@@ -170,6 +202,8 @@ class Run:
         self.kq_file = base / f"kq_r{self.retr_commit}_s{self.store_tag}.json"
         # a repeat run: its own folder, so its own (empty) model cache
         self.runs = base / f"repeat_{self.repeat}" if self.repeat else base
+        if self.replan:                           # its own folder: own model cache, plans and checker cache
+            self.runs = base / f"replan_{self.replan}"
         self.model_cache = self.runs / "model_cache"
         # the folder of the runs before the tuning pin (11-12 Oct), where the probe's prompts are
         self.unpinned_run_name = f"e2e_r{self.retr_commit}_s{self.store_tag}_p{self.instructions_sha[:8]}"
@@ -201,6 +235,10 @@ class Run:
         if self.repeat:
             say(f"REPEAT RUN '{self.repeat}': the DEV plans again, from {self.kq_file}, "
                 f"with their own model cache {self.model_cache}")
+        if self.replan:
+            say(f"RE-PLAN '{self.replan}': {list(self.answer_set)} planned again with a window of up to "
+                f"{REPLAN_SERVER['max_model_len']:,} tokens (at least {REPLAN_SERVER['min_model_len']:,}), "
+                f"from {self.kq_file.name}, in {self.runs}")
         if self.pages:
             who = " ".join(x for x in (self.settings["page_retriever_model"] or "retriever not named in a manifest",
                                        str(self.settings["page_retriever_commit"] or "")[:8]) if x)
@@ -240,6 +278,12 @@ def gpu_names() -> list:
 PARSER_SERVER = {"served_name": "parser", "max_model_len": 73728, "min_model_len": 65536,
                  "gpu_memory_utilization": GPU_UTIL, "seed": SEED, "stop_others": False,
                  "ready_timeout": 5400}
+# the re-plan (2 Dec 2026): a larger window, so the output can be longer than 49,152
+# tokens (9 of the 18 Nov plans ran out of room on all 3 attempts)
+REPLAN_SERVER = {"max_model_len": 131072, "min_model_len": 98304, "gpu_memory_utilization": 0.95}
+# a reply of up to ~110,000 tokens at ~30-38 tokens a second takes about an hour: more
+# than the client's usual limit of 3,600 s
+REPLAN_HTTP_TIMEOUT = 4 * 3600
 
 
 def parser_model_path() -> Path:
@@ -522,7 +566,10 @@ def _stage_parse(R: Run) -> int:
 
     kq = vr.load_json(R.kq_file, {})
     no_kq = [q for q in R.questions if q not in kq or kq[q].get("question") != R.questions[q]]
-    assert not no_kq, f"no Kq yet for {no_kq[:5]} -- the retrieval stage has not finished"
+    assert not no_kq, f"no Kq yet for {no_kq[:5]} -- " + (
+        "a re-plan reads the shared Kq and never makes it: these are not in it, or their text in "
+        "VINE_QUESTIONS differs from the text the Kq was made with" if R.replan
+        else "the retrieval stage has not finished")
     if R.pages:
         other = [q for q in R.questions if kq[q].get("evidence_code") != R.settings["page_evidence_code_sha256"]]
         assert not other, f"the evidence of {other[:5]} was made by other code -- run the retrieval stage again"
@@ -557,6 +604,15 @@ def _stage_parse(R: Run) -> int:
 
     servers = [None] * n
     errors = []
+    server_kw = {**PARSER_SERVER, **(REPLAN_SERVER if R.replan else {})}
+    prev = None
+    if R.replan:
+        # a resumed re-plan asks for exactly the window its first job got, so the output
+        # limit (part of the reply cache's key) stays the same; if that no longer fits, stop
+        prev = vr.load_json(R.run_dir / "parse_manifest.json", {}).get("max_model_len")
+        if prev:
+            server_kw.update(max_model_len=int(prev), min_model_len=int(prev))
+            say(f"re-plan resumed: asking for the window of the first job, {int(prev):,} tokens")
 
     def start(i: int) -> None:
         own = tmp / f"server{i}"          # each server's compile caches on the node's own disk
@@ -565,7 +621,7 @@ def _stage_parse(R: Run) -> int:
                 str(vllm_env / "bin" / "vllm"), str(model_path),
                 log_path=str(log_dir / f"vllm_{R.job}_gpu{i}.log"), port=port0 + i,
                 env=parser_server_env(gpus[i], own),
-                say=lambda m, i=i: say(f"[gpu{i}] {m}"), **PARSER_SERVER)
+                say=lambda m, i=i: say(f"[gpu{i}] {m}"), **server_kw)
         except Exception as e:                                   # noqa: BLE001
             errors.append((i, e))
 
@@ -582,9 +638,14 @@ def _stage_parse(R: Run) -> int:
             say(f"[gpu{i}] the server did not start: {e}")
     if not live:
         say("STOPPED: no parser server started. Send this log.")
+        if prev:
+            say(f"(a resumed re-plan asks for the first job's window, {int(prev):,} tokens. If that no longer "
+                f"fits, rename {R.run_dir / 'parse_manifest.json'} to parse_manifest_first.json and submit "
+                "again: the next job finds its window itself, and the plans already made are kept.)")
         return 1
     max_len = min(s["max_model_len"] for s in live)
-    max_tokens = min(49152, max_len - 21504)
+    # the re-plan: the same rule without the 49,152 cap (9 plans of 18 Nov ran out of room)
+    max_tokens = max_len - 21504 if R.replan else min(49152, max_len - 21504)
     engine = ENGINE
     say(f"{len(live)} servers ready | max_model_len {max_len} | max_tokens {max_tokens}")
 
@@ -607,7 +668,8 @@ def _stage_parse(R: Run) -> int:
         def make_ask(mt, url=s["base_url"]):
             return vc.make_ask_vllm(url, "parser", model_id=MODEL_ID, revision=REVISION, engine=engine,
                                     seed=SEED, max_tokens=mt, reasoning_effort=EFFORT,
-                                    cache_dir=str(R.model_cache))
+                                    cache_dir=str(R.model_cache),
+                                    **({"timeout": REPLAN_HTTP_TIMEOUT} if R.replan else {}))
         asks.append((i, vr.BudgetedAsk(make_ask, s["base_url"], "parser", max_len=max_len, max_tokens=max_tokens,
                                        template_kwargs={"enable_thinking": True, "reasoning_effort": EFFORT})))
     if not asks:
@@ -624,6 +686,11 @@ def _stage_parse(R: Run) -> int:
         "instructions_sha256": R.instructions_sha, "kq_file": R.kq_file.name,
         "retrieval_settings": R.settings, "machine": "FASTER", "slurm_job": R.job,
         "one_request_at_a_time": True, "engine": engine, "model_path_used": str(model_path),
+        "replan": ({"name": R.replan, "questions": list(R.answer_set), "server": REPLAN_SERVER,
+                    "server_asked": {k: server_kw[k] for k in ("max_model_len", "min_model_len")},
+                    "http_timeout_s": REPLAN_HTTP_TIMEOUT,
+                    "max_tokens": "max_model_len - 21504, no 49152 cap (cut for a longer prompt by BudgetedAsk)"}
+                   if R.replan else None),
         "pin_tuning": {"file": "hprc/pin_tuning/sitecustomize.py", "sha256_8": PIN_SHA,
                        "rule": "each self-tuning kernel keeps its first working option, not the fastest"}})
 
@@ -719,22 +786,25 @@ def stage_execute(R: Run) -> int:
     assert mode in ("", "network", "sequential", "rerun"), \
         f"VINE_EXEC_MODE={mode!r}: use network, sequential or rerun, or leave it empty"
     assert not (mode and R.pages), "the network / one-by-one test runs on VINE's own evidence, not a pages run"
+    assert not (mode and R.replan), "a re-plan's plans run with the plain execute stage (no VINE_EXEC_MODE)"
     tag = f"_{mode}" if mode else ""
 
     records = vr.load_json(R.plans_file, {})
     no_plan = [q for q in R.questions if q not in records]
     assert not no_plan, f"no plan yet for {no_plan[:5]} -- the parse stage has not finished"
     fingerprint = ""
-    if mode:
+    if mode or R.replan:
         # the same plans in both modes: the fingerprint of every question's plan
         specs = json.dumps({q: records[q].get("spec") for q in sorted(R.questions)}, sort_keys=True)
         fingerprint = hashlib.sha256(specs.encode()).hexdigest()[:12]
-        say(f"MODE {mode}: plans fingerprint {fingerprint} ({len(R.questions)} questions)")
-    if R.pages:
+        say(f"{'MODE ' + mode if mode else 'RE-PLAN ' + R.replan}: plans fingerprint {fingerprint} "
+            f"({len(R.questions)} questions)")
+    if R.pages or R.replan:
         # the pages run shows the parser far more provisions; stop before the API if the
         # plans grew past what was agreed (VINE_MAX_CHECKS, default 2000: about $52)
         n_checks = sum(len((records[q].get("spec") or {}).get("obligations") or []) for q in R.questions)
-        cap = os.environ.get("VINE_MAX_CHECKS", "").strip() or "2000"
+        # (the re-plan: 9 big questions, so a lower limit: 600 checks, about $16)
+        cap = os.environ.get("VINE_MAX_CHECKS", "").strip() or ("2000" if R.pages else "600")
         assert cap.isdigit(), f"VINE_MAX_CHECKS={cap!r}: give a whole number of checks"
         cap = int(cap)
         say(f"plans: {n_checks} checks in all; limit {cap} (about ${cap * 0.026:.0f})")
@@ -805,6 +875,8 @@ def stage_execute(R: Run) -> int:
                 "machine": "FASTER", "slurm_job": R.job}
     if mode:
         manifest.update({"exec_mode": mode, "checker_cache": cache_dir.name, "plans_fingerprint": fingerprint})
+    if R.replan:
+        manifest.update({"replan": R.replan, "checker_cache": cache_dir.name, "plans_fingerprint": fingerprint})
     vr.save_json(R.run_dir / f"exec_manifest_{R.commit}{tag}.json", manifest)
 
     def run_case(qid: str) -> dict:
@@ -943,6 +1015,10 @@ def main() -> int:
     if bool(R.probe) != (args.stage == "probe"):
         say("STOPPED: the probe stage runs with VINE_PROBE set, and only then -- "
             "submit it with: bash hprc/run.sh ACCOUNT 4 probe NAME")
+        return 2
+    if R.replan and args.stage not in ("parse", "execute"):
+        say(f"STOPPED: a re-plan (VINE_REPLAN={R.replan}) runs the parse and execute stages only, not "
+            f"{args.stage} (it reads the shared Kq and must never write it)")
         return 2
     if os.environ.get("VINE_EXEC_MODE", "").strip() and args.stage != "execute":
         say(f"STOPPED: VINE_EXEC_MODE is for the execute stage only, not {args.stage}")
