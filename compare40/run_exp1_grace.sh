@@ -3,11 +3,12 @@
 #
 #   bash compare40/run_exp1_grace.sh ACCOUNT prepare
 #   bash compare40/run_exp1_grace.sh ACCOUNT run BUDGET_USD [FORMS] [ONLY]
+#   bash compare40/run_exp1_grace.sh ACCOUNT batch BUDGET_USD [FORMS] [ONLY]
 #
 #   ACCOUNT     your project account number (Grace: 132692299628)
-#   BUDGET_USD  run: the most this run may spend on the API, in dollars (it stops before passing it)
-#   FORMS       run: comma-separated, from K2,K3,K4,K5,K6 (default all five)
-#   ONLY        run: comma-separated question ids, for a small first try (default all 150)
+#   BUDGET_USD  run/batch: the most it may spend on the API, in dollars (it stops before passing it)
+#   FORMS       run: comma-separated, from K2,K3,K4,K5,K6 (default all five); batch may add K1
+#   ONLY        run/batch: comma-separated question ids, for a small first try (default all 150)
 #
 # prepare = two jobs:
 #   1. rank (1 A100, gpu partition, up to 2 h): VINE's reranker orders each question's pieces (K4).
@@ -17,23 +18,29 @@
 #      and pictures; no API call), run_exp1.py price (Anthropic's free token counts; no answer is made).
 #      Its log ends with the cost of each form. Nothing is paid in these two jobs.
 # run = one job (CPU, medium partition, up to 10 h): the answers, one Sonnet 5.5 call a question.
+# batch = one job (CPU, medium partition, up to 24 h): the same answers through Anthropic's Message
+#   Batches API at half price; it sends, waits and saves. If it is stopped, the same command goes on.
 #
 # The questions are $SCRATCH/questions150/questions_150.json; the pages are the 814-point VisRAG
 # run's (compare40_runs/visrag/). Output: $SCRATCH/Beyond_RAG/compare40_runs/exp1/. No earlier run's
 # file is changed. The key is always read from $VINE_HOME/anthropic_key.
 set -euo pipefail
-USAGE="usage: bash compare40/run_exp1_grace.sh ACCOUNT prepare | ACCOUNT run BUDGET_USD [FORMS] [ONLY]"
+USAGE="usage: bash compare40/run_exp1_grace.sh ACCOUNT prepare | ACCOUNT run|batch BUDGET_USD [FORMS] [ONLY]"
 [ $# -ge 2 ] || { echo "$USAGE"; exit 1; }
 ACCT="$1"; STEP="$2"
 [[ "$ACCT" =~ ^[0-9]+$ ]] || { echo "ACCOUNT must be a number: $ACCT"; exit 1; }
 BUDGET=""; FORMS="K2,K3,K4,K5,K6"; ONLY=""
 case "$STEP" in
     prepare) [ $# -eq 2 ] || { echo "$USAGE"; exit 1; } ;;
-    run)
+    run|batch)
         [ $# -ge 3 ] && [ $# -le 5 ] || { echo "$USAGE"; exit 1; }
         BUDGET="$3"; FORMS="${4:-$FORMS}"; ONLY="${5:-}"
         [[ "$BUDGET" =~ ^[0-9]+(\.[0-9]+)?$ ]] || { echo "BUDGET_USD must be a number of dollars: $BUDGET"; exit 1; }
-        [[ "$FORMS" =~ ^K[2-6](,K[2-6])*$ ]] || { echo "FORMS must be from K2,K3,K4,K5,K6: $FORMS"; exit 1; }
+        if [ "$STEP" = "run" ]; then
+            [[ "$FORMS" =~ ^K[2-6](,K[2-6])*$ ]] || { echo "FORMS must be from K2,K3,K4,K5,K6: $FORMS"; exit 1; }
+        else
+            [[ "$FORMS" =~ ^K[1-6](,K[1-6])*$ ]] || { echo "FORMS must be from K1,K2,K3,K4,K5,K6: $FORMS"; exit 1; }
+        fi
         [[ -z "$ONLY" || "$ONLY" =~ ^[A-Za-z0-9_]+(,[A-Za-z0-9_]+)*$ ]] || { echo "ONLY must be ids joined by commas: $ONLY"; exit 1; }
         ;;
     *) echo "$USAGE"; exit 1 ;;
@@ -99,12 +106,13 @@ if [ "$STEP" = "prepare" ]; then
     echo "   watch:  tail -f $LOG/exp1_prepare_$p.log"
 else
     [ -s "$OUT/price.json" ] || { echo "no $OUT/price.json: run  bash compare40/run_exp1_grace.sh $ACCT prepare  first"; exit 1; }
-    a=$(sbatch --parsable --account="$ACCT" --job-name="exp1_run" --partition=medium \
-         --export="$EXP" --nodes=1 --ntasks=1 --cpus-per-task=1 --mem=16G --time=10:00:00 \
-         --output="$LOG/exp1_run_%j.log" compare40/exp1_job.slurm)
+    HOURS="10:00:00"; [ "$STEP" = "batch" ] && HOURS="24:00:00"
+    a=$(sbatch --parsable --account="$ACCT" --job-name="exp1_$STEP" --partition=medium \
+         --export="$EXP" --nodes=1 --ntasks=1 --cpus-per-task=1 --mem=16G --time="$HOURS" \
+         --output="$LOG/exp1_${STEP}_%j.log" compare40/exp1_job.slurm)
     a="${a%%;*}"
     [[ "$a" =~ ^[0-9]+$ ]] || { echo "Slurm did not return a job number. Look with  squeue -u $USER" >&2; exit 1; }
-    echo "run: forms $FORMS${ONLY:+, questions $ONLY}, budget \$$BUDGET (CPU, up to 10 h): job $a"
-    echo "   watch:  tail -f $LOG/exp1_run_$a.log"
+    echo "$STEP: forms $FORMS${ONLY:+, questions $ONLY}, budget \$$BUDGET (CPU, up to ${HOURS%%:*} h): job $a"
+    echo "   watch:  tail -f $LOG/exp1_${STEP}_$a.log"
     echo "   answers -> $OUT/answers_<FORM>_questions_150.jsonl"
 fi

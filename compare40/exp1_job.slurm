@@ -4,6 +4,7 @@
 #   EXP1_STEP=prepare  forms (the evidence), check (K1 = the 814-point run's prompts; no API call),
 #                      price (Anthropic's free token counts; no answer is made). Nothing is paid.
 #   EXP1_STEP=run      the answers, with the budget EXP1_BUDGET (dollars).
+#   EXP1_STEP=batch    the same answers through Anthropic's Message Batches API (half price).
 #SBATCH --job-name=exp1
 #SBATCH --nodes=1
 #SBATCH --ntasks=1
@@ -42,15 +43,16 @@ if [ "$EXP1_STEP" = "prepare" ]; then
     echo; echo "=== price: Anthropic's token counts (free; no answer is made) ==="
     key
     "$RETR_ENV/bin/python" -I -u compare40/run_exp1.py price --forms K2,K3,K4,K5,K6
-elif [ "$EXP1_STEP" = "run" ]; then
+elif [ "$EXP1_STEP" = "run" ] || [ "$EXP1_STEP" = "batch" ]; then
     : "${EXP1_BUDGET:?submit with compare40/run_exp1_grace.sh}"
     # a second answer job would ask (and pay for) the same questions again
     sq=$(squeue -h -u "$USER" -t RUNNING -o "%i %j") || { echo "STOPPED: squeue failed"; exit 1; }
-    dup=$(grep -E " exp1_run" <<<"$sq" | grep -v "^$SLURM_JOB_ID " || true)
+    dup=$(grep -E " exp1_(run|batch)" <<<"$sq" | grep -v "^$SLURM_JOB_ID " || true)
     [ -z "$dup" ] || { echo "STOPPED: another Experiment 1 answer job is running:"; echo "$dup"; exit 1; }
     key
     set +e
-    "$RETR_ENV/bin/python" -I -u compare40/run_exp1.py run --forms "$FORMS" --budget-usd "$EXP1_BUDGET" ${ONLY:+--only "$ONLY"}
+    "$RETR_ENV/bin/python" -I -c "import anthropic; print('anthropic library', anthropic.__version__)" || true
+    "$RETR_ENV/bin/python" -I -u compare40/run_exp1.py "$EXP1_STEP" --forms "$FORMS" --budget-usd "$EXP1_BUDGET" ${ONLY:+--only "$ONLY"}
     RC=$?
     set -e
     echo; echo "Experiment 1 answers exit $RC | $(date '+%Y-%m-%d %H:%M:%S')"

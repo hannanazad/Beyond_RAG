@@ -386,33 +386,99 @@ for r in [json.loads(x) for x in open(sys.argv[3]) if x.strip()]:
     Image.new("RGB", (30, 40), (110, 0, 0)).save(pg)
 
     api_driver = r'''
-import sys, json, types, re, hashlib
+import sys, json, types, re, hashlib, os
 sys.dont_write_bytecode = True
 sys.path.insert(0, sys.argv[1] + "/gems_rag")
 import mrag.vlm as V
+ROOT = os.environ["TEST_ROOT"]
+def log(**k):
+    with open(os.path.join(ROOT, "api_calls.jsonl"), "a") as f:
+        f.write(json.dumps(k) + chr(10))
 def size(messages):
     c = messages[0]["content"]
     return sum(1 for x in c if x["type"] == "image") * 1000 + len(c[-1]["text"]) // 4
 def count_tokens(model, messages):
     return types.SimpleNamespace(input_tokens=size(messages))
-seen = set()
-def create(model, max_tokens, messages):
+def reply(model, max_tokens, messages):
     text = messages[0]["content"][-1]["text"]
     q = re.findall(r"Question: (.*)", text)[-1]
-    key = hashlib.sha256(text.encode()).hexdigest()
-    cut = q.startswith("Made-up question two") and "SHEET ONE ROW" in text and "[Section" in text and key not in seen
-    seen.add(key)
-    import os
-    with open(os.path.join(os.environ["TEST_ROOT"], "api_calls.jsonl"), "a") as f:
-        f.write(json.dumps({"max_tokens": max_tokens, "cut": cut}) + chr(10))
-    return types.SimpleNamespace(id="msg_test", stop_reason="max_tokens" if cut else "end_turn",
-                                 content=[{"type": "text", "text": "Direct Answer: made up. " + q}],
-                                 usage={"input_tokens": size(messages), "output_tokens": 16000 if cut else 2000})
-client = types.SimpleNamespace(messages=types.SimpleNamespace(count_tokens=count_tokens, create=create))
+    cut = q.startswith("Made-up question two") and "SHEET ONE ROW" in text and "[Section" in text and max_tokens == 16000
+    req = hashlib.sha256((json.dumps(messages, sort_keys=True) + str(max_tokens)).encode()).hexdigest()[:12]
+    return {"id": "msg_test", "type": "message", "role": "assistant", "model": model,
+            "stop_reason": "max_tokens" if cut else "end_turn",
+            "content": [{"type": "thinking", "thinking": "hidden"}, {"type": "text", "text": f"Direct Answer: made up. {q} [request {req}]"}],
+            "usage": {"input_tokens": size(messages), "output_tokens": 16000 if cut else 2000}}
+SDK_RULE = os.environ.get("FAKE_SDK_RULE") == "1"
+if SDK_RULE:                                     # the anthropic library's rule for long non-streaming calls
+    k = types.ModuleType("anthropic._constants")
+    k.DEFAULT_TIMEOUT, k.MODEL_NONSTREAMING_TOKENS = "default-timeout", {}
+    an = types.ModuleType("anthropic")
+    an._constants, an.__version__ = k, "test"
+    sys.modules["anthropic"], sys.modules["anthropic._constants"] = an, k
+def rule(max_tokens, _limit=None):
+    if os.environ.get("FAKE_RULE_BROKEN") == "1":
+        raise TypeError("made-up: another signature")
+    if max_tokens > 21333:
+        raise ValueError("Streaming is strongly recommended for operations that may take longer than 10 minutes")
+def create(model, max_tokens, messages):
+    if SDK_RULE:
+        rule(max_tokens)
+    log(kind="message", max_tokens=max_tokens)
+    return types.SimpleNamespace(**reply(model, max_tokens, messages))
+FB = os.path.join(ROOT, "fake_batches")
+os.makedirs(FB, exist_ok=True)
+def b_path(bid):
+    return os.path.join(FB, bid + ".json")
+import datetime
+def stamp():
+    return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+def b_create(requests):
+    if os.environ.get("FAKE_CREATE_FAIL") == "1":
+        raise TimeoutError("made-up timeout while sending")
+    bid = "msgbatch_%03d" % len(os.listdir(FB))
+    json.dump({"requests": requests, "polls": 0, "created_at": stamp()}, open(b_path(bid), "w"))
+    log(kind="batch", id=bid, n=len(requests))
+    if os.environ.get("FAKE_DOUBLE") == "1":   # as if the library had sent it twice
+        b2 = "msgbatch_%03d" % len(os.listdir(FB))
+        json.dump({"requests": requests, "polls": 0, "created_at": stamp()}, open(b_path(b2), "w"))
+    return {"id": bid, "processing_status": "in_progress", "created_at": stamp()}
+def b_retrieve(bid):
+    d = json.load(open(b_path(bid)))
+    d["polls"] += 1
+    json.dump(d, open(b_path(bid), "w"))
+    ended = os.environ.get("FAKE_HANG") != "1" and d["polls"] >= 2
+    return {"id": bid, "processing_status": "ended" if ended else "in_progress",
+            "request_counts": {"processing": 0 if ended else len(d["requests"])}, "ended_at": "2026-12-06T01:00:00Z"}
+def b_results(bid):
+    for rq in json.load(open(b_path(bid)))["requests"]:
+        cid, p = rq["custom_id"], rq["params"]
+        if cid == "K5_VQ901_0":
+            yield {"custom_id": cid, "result": {"type": "errored", "error": {"type": "api_error"}}}
+            continue
+        m = reply(**p)
+        if cid == "K2_VQ902_0":
+            m.update(stop_reason="refusal", content=[])
+        yield {"custom_id": cid, "result": {"type": "succeeded", "message": m}}
+def b_list(limit=20):
+    out = []
+    for name in sorted(os.listdir(FB), reverse=True):
+        d = json.load(open(os.path.join(FB, name)))
+        out.append({"id": name[:-5], "created_at": d["created_at"], "processing_status": "in_progress",
+                    "request_counts": {"processing": len(d["requests"])}})
+    return iter(out)
+batches = types.SimpleNamespace(create=b_create, retrieve=b_retrieve, results=b_results, list=b_list)
+client = types.SimpleNamespace(messages=types.SimpleNamespace(count_tokens=count_tokens, create=create, batches=batches))
+if SDK_RULE:
+    client.timeout, client._calculate_nonstreaming_timeout = "default-timeout", rule
 V.VLM.load = lambda self: self
 V.VLM._anthropic_client_for = lambda self, m: client
 import time
-time.sleep = lambda s: None
+polls = [0]
+def sleep(s):
+    polls[0] += 1
+    if os.environ.get("FAKE_HANG") == "1" and polls[0] > 3:
+        raise SystemExit("the job was stopped (made up)")
+time.sleep = sleep
 sys.argv = [sys.argv[2]] + sys.argv[3:]
 import runpy
 runpy.run_path(sys.argv[0], run_name="__main__")
@@ -440,7 +506,7 @@ runpy.run_path(sys.argv[0], run_name="__main__")
     a = A2[0]
     check(a["status"] == "ok" and a["form"] == "K2" and a["cost_usd"] > 0 and a["evidence_sha256"] == F[("K2", "VQ901")]["evidence_sha256"]
           and a["images"] == [i["image_path"] for i in F[("K2", "VQ901")]["images"]] and a["prompt_style"] == "fewshot"
-          and a["answer"].endswith(QUESTIONS["VQ901"]), "a record: the form, the evidence, the pictures, the cost, the answer")
+          and QUESTIONS["VQ901"] in a["answer"] and a["sent_via"] == "messages" and a["latency_s"] is not None, "a record: the form, the evidence, the pictures, the cost, the answer")
     rc, out = run([str(REPO), str(RUNNER), "run", "--forms", "K2", "--only", "VQ999", "--budget-usd", "50"], env, api_driver)
     check(rc != 0 and "K2 is not in forms.jsonl" in out, "a form or question not in forms.jsonl stops the run before any call")
     pj = exp1 / "price.json"
@@ -464,6 +530,144 @@ runpy.run_path(sys.argv[0], run_name="__main__")
           "a reply cut off and retried by GEMS-RAG (16k, then 32k): both replies are counted")
     total = sum(r["cost_usd"] for f in ("K2", "K3", "K4", "K5", "K6") for r in jsonl(exp1 / f"answers_{f}_questions_150.jsonl"))
     check(f"Experiment 1 in all ${total:.2f}" in out, "the running total is the sum of what every record was billed")
+
+    print("6b. run_exp1 batch (half price)")
+
+    def calls():
+        f_ = root / "api_calls.jsonl"
+        return [json.loads(x) for x in f_.read_text().splitlines()] if f_.exists() else []
+    n_messages = sum(c["kind"] == "message" for c in calls())
+    exp1b = root / "exp1b"
+    exp1b.mkdir()
+    for name in ("forms.jsonl", "price.json"):
+        shutil.copy(exp1 / name, exp1b / name)
+    rc, out = run([str(REPO), str(RUNNER), "batch", "--exp1", str(exp1b), "--forms", "K1,K2,K3,K4,K5,K6", "--budget-usd", "0.05"],
+                  env, api_driver)
+    check(rc == 3 and "STOPPED before sending" in out and not any(c["kind"] == "batch" for c in calls()),
+          "batch: a round that would pass the budget is not sent")
+    hang = dict(env, FAKE_HANG="1")
+    rc, out = run([str(REPO), str(RUNNER), "batch", "--exp1", str(exp1b), "--forms", "K1,K2,K3,K4,K5,K6", "--budget-usd", "50"],
+                  hang, api_driver)
+    sent1 = [c for c in calls() if c["kind"] == "batch"]
+    st = json.loads((exp1b / "batch" / "state.json").read_text())
+    check(rc != 0 and len(sent1) == 1 and sent1[0]["n"] == 12 and st["batches"][0]["id"] == sent1[0]["id"]
+          and not st.get("submitting"), "batch: 12 requests sent in one batch; its number saved before waiting")
+    # as if a job had been stopped while saving the first batch's replies: 5 saved, half a line, not marked collected
+    fake = json.loads((root / "fake_batches" / (sent1[0]["id"] + ".json")).read_text())
+    rp = exp1b / "batch" / "replies.jsonl"
+    with rp.open("w") as w:
+        for rq in fake["requests"][:5]:
+            f_, q_, n_ = rq["custom_id"].split("_")
+            w.write(json.dumps({"form": f_, "question_id": q_, "n": int(n_), "custom_id": rq["custom_id"],
+                                "params_sha256": st["batches"][0]["requests"][rq["custom_id"]][3], "batch_id": sent1[0]["id"],
+                                "kind": "succeeded", "message": {"id": "m", "type": "message", "role": "assistant",
+                                "model": "claude-sonnet-5-5", "stop_reason": "end_turn", "content": [{"type": "text",
+                                "text": "PARTLY SAVED"}], "usage": {"input_tokens": 1, "output_tokens": 1}}, "error": None}) + "\n")
+        w.write('{"form": "K2", "question_id": "VQ9')
+    rc, out = run([str(REPO), str(RUNNER), "batch", "--exp1", str(exp1b), "--forms", "K1,K2,K3,K4,K5,K6", "--budget-usd", "50"],
+                  env, api_driver)
+    reps = jsonl(rp)
+    check("dropped an unfinished last line of replies.jsonl" in out and len({x["custom_id"] for x in reps}) == len(reps)
+          and sum("PARTLY SAVED" in json.dumps(x) for x in reps) == 5,
+          "batch: a job stopped while saving replies: half a line dropped, saved replies kept, none saved twice")
+    for name in ("replies.jsonl", "state.json"):                     # the clean case for the checks below
+        (exp1b / "batch" / name).unlink()
+    for f_ in ("K1", "K2", "K3", "K4", "K5", "K6"):
+        (exp1b / f"answers_{f_}_questions_150.jsonl").unlink(missing_ok=True)
+    shutil.rmtree(root / "fake_batches")
+    (root / "api_calls.jsonl").write_text("")
+    rc, out = run([str(REPO), str(RUNNER), "batch", "--exp1", str(exp1b), "--forms", "K1,K2,K3,K4,K5,K6", "--budget-usd", "50"],
+                  hang, api_driver)
+    sent1 = [c for c in calls() if c["kind"] == "batch"]
+    rc, out = run([str(REPO), str(RUNNER), "batch", "--exp1", str(exp1b), "--forms", "K1,K2,K3,K4,K5,K6", "--budget-usd", "50"],
+                  env, api_driver)
+    sent = [c for c in calls() if c["kind"] == "batch"]
+    check(rc == 0 and sent[0] == sent1[0] and len(sent) == 2 and sent[1]["n"] == 6,
+          f"batch started again: it waits for the batch already sent (none sent twice); round 2 sends the 6 retries ({out[-500:]})")
+    check(sum(c["kind"] == "message" for c in calls()) == 0, "batch: no normal (full-price) call")
+    B = {f: {x["question_id"]: x for x in jsonl(exp1b / f"answers_{f}_questions_150.jsonl")} for f in ("K1", "K2", "K3", "K4", "K5", "K6")}
+    Rn = {f: {x["question_id"]: x for x in jsonl(exp1 / f"answers_{f}_questions_150.jsonl")} for f in ("K2", "K3", "K4", "K5", "K6")}
+    check(all(len(B[f]) == 2 and all(x["status"] == "ok" and x["sent_via"] == "batch" and x["latency_s"] is None for x in B[f].values())
+              for f in B), "batch: every form (K1 too) answered for every question")
+    check(all(B[f][q]["answer"] == Rn[f][q]["answer"] and B[f][q]["request_sha256"] == Rn[f][q]["request_sha256"]
+              for f in Rn for q in Rn[f]), "batch: the same requests as the normal way (each answer names a hash of its request)")
+    k3 = B["K3"]["VQ902"]
+    check(len(k3["batch_replies"]) == 2 and k3["api_debug"]["requested_max_tokens"] == 32000 and len(k3["billed_replies"]) == 2
+          and abs(k3["cost_usd"] - Rn["K3"]["VQ902"]["cost_usd"] / 2) < 1e-4,
+          "batch: a reply cut off at 16k is asked again at 32k by GEMS-RAG's own code; both replies at half price")
+    k2 = B["K2"]["VQ902"]
+    check(k2["attempts"] == 2 and len(k2["batch_replies"]) == 2 and len(k2["billed_replies"]) == 2,
+          "batch: a refused reply is tried again (the runner's tries)")
+    k5 = B["K5"]["VQ901"]
+    check(k5["attempts"] == 2 and [x["kind"] for x in k5["batch_replies"]] == ["errored", "succeeded"]
+          and len(k5["billed_replies"]) == 1, "batch: a failed batch request is tried again and not counted as billed")
+    total_b = sum(x["cost_usd"] for f in B for x in B[f].values())
+    check(f"the batch way spent ${total_b:.2f} (half price)" in out, "batch: the spending printed is what the answers were billed")
+    rc, out = run([str(REPO), str(RUNNER), "batch", "--exp1", str(exp1b), "--forms", "K1,K2,K3,K4,K5,K6", "--budget-usd", "50"],
+                  env, api_driver)
+    check(rc == 0 and len([c for c in calls() if c["kind"] == "batch"]) == 2 and "0 request(s) still to send" in out,
+          "batch run again when all is done: nothing is sent")
+    exp1c = root / "exp1c"
+    (exp1c / "batch").mkdir(parents=True)
+    for name in ("forms.jsonl", "price.json"):
+        shutil.copy(exp1 / name, exp1c / name)
+    (exp1c / "batch" / "state.json").write_text(json.dumps({"batches": [], "submitting": {
+        "started_utc": "2026-12-06T00:00:00+00:00", "custom_ids": ["K2_VQ901_0"]}}))
+    n_before = len(calls())
+    rc, out = run([str(REPO), str(RUNNER), "batch", "--exp1", str(exp1c), "--forms", "K2", "--budget-usd", "50"], env, api_driver)
+    check(rc == 4 and "being sent when the last job ended" in out and "msgbatch_0" in out and len(calls()) == n_before,
+          "batch: if a job ended while sending, it stops and lists the batches (nothing sent twice)")
+
+    def fresh(name):
+        d = root / name
+        d.mkdir()
+        for nm in ("forms.jsonl", "price.json"):
+            shutil.copy(exp1 / nm, d / nm)
+        return d
+    sdk = dict(env, FAKE_SDK_RULE="1")
+    d_run, d_bat = fresh("exp1d"), fresh("exp1e")
+    rc1, out1 = run([str(REPO), str(RUNNER), "run", "--exp1", str(d_run), "--forms", "K3", "--budget-usd", "50"], sdk, api_driver)
+    rc2, out2 = run([str(REPO), str(RUNNER), "batch", "--exp1", str(d_bat), "--forms", "K3", "--budget-usd", "50"], sdk, api_driver)
+    A1 = {x["question_id"]: x for x in jsonl(d_run / "answers_K3_questions_150.jsonl")}
+    A2 = {x["question_id"]: x for x in jsonl(d_bat / "answers_K3_questions_150.jsonl")}
+    check(A1["VQ902"]["status"] == A2["VQ902"]["status"] == "error" and len(A1["VQ902"]["billed_replies"]) == 3
+          and len(A2["VQ902"]["billed_replies"]) == 3 and "Streaming is strongly recommended" in A2["VQ902"]["error"]
+          and abs(A2["VQ902"]["cost_usd"] - A1["VQ902"]["cost_usd"] / 2) < 1e-4 and A1["VQ901"]["answer"] == A2["VQ901"]["answer"],
+          "the library's rule (no 32k non-streaming call) holds the same in run and batch: same tries, same result")
+    n_lines = len(jsonl(d_bat / "answers_K3_questions_150.jsonl"))
+    n_b = len([c for c in calls() if c["kind"] == "batch"])
+    rc, out = run([str(REPO), str(RUNNER), "batch", "--exp1", str(d_bat), "--forms", "K3", "--budget-usd", "50"], sdk, api_driver)
+    check(rc == 0 and len(jsonl(d_bat / "answers_K3_questions_150.jsonl")) == n_lines
+          and len([c for c in calls() if c["kind"] == "batch"]) == n_b,
+          "batch again: an answer that failed its 3 tries is final (not written again, nothing sent)")
+    d_open = fresh("exp1f")
+    (d_open / "batch").mkdir()
+    (d_open / "batch" / "state.json").write_text(json.dumps({"batches": [{"id": "msgbatch_open", "requests": {}}], "submitting": None}))
+    rc, out = run([str(REPO), str(RUNNER), "run", "--exp1", str(d_open), "--forms", "K2", "--budget-usd", "50"], env, api_driver)
+    check(rc != 0 and "batches of the batch way are still open" in out, "run refuses while batches are open (no paying twice)")
+    d_dbl = fresh("exp1g")
+    rc, out = run([str(REPO), str(RUNNER), "batch", "--exp1", str(d_dbl), "--forms", "K2,K2", "--only", "VQ901", "--budget-usd", "50"],
+                  dict(env, FAKE_DOUBLE="1"), api_driver)
+    st_g = json.loads((d_dbl / "batch" / "state.json").read_text())
+    check(rc == 4 and "other batches were made at the same time" in out and len(st_g["batches"]) == 1
+          and len(st_g["batches"][0]["requests"]) == 1, "a second batch made by the library's retry is caught; a form named twice is sent once")
+    d_fail = fresh("exp1h")
+    rc, out = run([str(REPO), str(RUNNER), "batch", "--exp1", str(d_fail), "--forms", "K2", "--budget-usd", "50"],
+                  dict(env, FAKE_CREATE_FAIL="1"), api_driver)
+    rc2, out2 = run([str(REPO), str(RUNNER), "batch", "--exp1", str(d_fail), "--forms", "K2", "--budget-usd", "50"], env, api_driver)
+    check(rc == 4 and "sending a batch failed" in out and rc2 == 4 and "being sent when the last job ended" in out2,
+          "a failed send stops, and the next start asks before sending again")
+    d_bad = fresh("exp1j")
+    rc, out = run([str(REPO), str(RUNNER), "batch", "--exp1", str(d_bad), "--forms", "K2", "--budget-usd", "50"],
+                  dict(env, FAKE_SDK_RULE="1", FAKE_RULE_BROKEN="1"), api_driver)
+    check(rc != 0 and "refuses a normal request" in out and not (d_bad / "answers_K2_questions_150.jsonl").exists(),
+          "a library check that refuses even the normal request stops the batch way before anything (no error answers)")
+    d_nl = fresh("exp1i")
+    rec0 = jsonl(exp1 / "answers_K2_questions_150.jsonl")[0]
+    (d_nl / "answers_K2_questions_150.jsonl").write_text(json.dumps(rec0))      # complete, no newline at the end
+    rc, out = run([str(REPO), str(RUNNER), "run", "--exp1", str(d_nl), "--forms", "K2", "--budget-usd", "50"], env, api_driver)
+    check(rc == 0 and len(jsonl(d_nl / "answers_K2_questions_150.jsonl")) == 2 and "SKIP VQ901" in out,
+          "a last line without its newline is kept whole and not joined to the next")
 
     print("7. pictures")
     sys.path.insert(0, str(REPO / "compare40"))
@@ -543,7 +747,11 @@ runpy.run_path(sys.argv[0], run_name="__main__")
     rc, out, calls = grace("132692299628", "run", "40.5", "K2,K5", "VQ001,VQ002")
     check(rc == 0 and len(calls) == 1 and "EXP1_BUDGET=40.5" in calls[0] and "EXP1_FORMS=K2:K5" in calls[0]
           and "EXP1_ONLY=VQ001:VQ002" in calls[0] and "--partition=medium" in calls[0], "run: budget, forms and questions")
-    for bad in (("x", "prepare"), ("132692299628", "run"), ("132692299628", "run", "ten"), ("132692299628", "run", "9", "K1"),
+    rc, out, calls8 = grace("132692299628", "batch", "70", "K1,K2,K3,K4,K5,K6")
+    check(rc == 0 and len(calls8) == 1 and "EXP1_STEP=batch" in calls8[0] and "--time=24:00:00" in calls8[0]
+          and "--job-name=exp1_batch" in calls8[0] and "EXP1_FORMS=K1:K2:K3:K4:K5:K6" in calls8[0] and "EXP1_BUDGET=70" in calls8[0],
+          "batch: one CPU job of up to 24 h; it may take K1")
+    for bad in (("x", "prepare"), ("132692299628", "run", "9", "K1,K2"), ("132692299628", "batch", "9", "K7"), ("132692299628", "run"), ("132692299628", "run", "ten"), ("132692299628", "run", "9", "K1"),
                 ("132692299628", "run", "9", "K2", "VQ1;rm"), ("132692299628", "go")):
         rc, out, calls = grace(*bad)
         check(rc != 0 and not calls, f"refused: {' '.join(bad)}")
