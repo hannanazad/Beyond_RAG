@@ -50,6 +50,24 @@
 #                checker call if the plans hold more than VINE_MAX_CHECKS checks
 #                (default 600 here, about $16). Logs: vine_<stage>_replan_<job>.log
 #
+#   VINE_QUESTIONS=FILE VINE_MAX_CHECKS=N bash hprc/run.sh ACCOUNT 1 exp2 CELL PLANS_FILE
+#   exp2         one cell of Experiment 2 (changes_128, 8 Dec 2026): the execute stage only,
+#                on the fixed plans of PLANS_FILE ({id: plan record}), in
+#                parser_runs_faster/exp2_CELL/ with its own copy of the plans and its own
+#                reply cache. The cells (the checker is never the planner of its plans):
+#                  V1   Qwen's plans; checker and writer Sonnet 5.5 (as old VINE), local
+#                       context, the writer sees every reason
+#                  V2   as V1, global context (the question and all of Kq, for every check)
+#                  V3   as V1, the oracle plans
+#                  V4   as V2, the oracle plans
+#                  V7   as V1, the plans of hprc/exp2_plan_api.py (Opus 5.5)
+#                  V1f  as V1, but the writer sees reasons of FALSE results only (as before);
+#                       reads V1's reply cache, so only the writer is new (run it after V1;
+#                       it stops if any checker reply was not in V1's cache)
+#                A cell refuses plans made by another planner than its own.
+#                VINE_MAX_CHECKS has no default here: give the agreed limit. The job waits for
+#                any VINE retrieval or execute job already queued (the vector store).
+#
 #   retrieval : 1 A100, the retrieval check on 154 DEV cases (the gate) + Kq
 #   parse     : GPUS A100s, one parser server on each, the plans
 #   execute   : 1 A100, the checkers (Anthropic API) + the answers
@@ -67,7 +85,32 @@ PAGES=""
 EXEC_MODE=""
 REPLAN=""
 REPLAN_IDS=""
-if [ "$FIRST" = execute ] && [ -n "${4:-}" ]; then
+EXP2=""
+EXP2_PLANS=""
+EXP2_SET=""
+if [ "$FIRST" = exp2 ]; then
+    EXP2_USAGE="usage: VINE_QUESTIONS=FILE VINE_MAX_CHECKS=N bash hprc/run.sh ACCOUNT 1 exp2 CELL PLANS_FILE"
+    EXP2="${4:-}"
+    EXP2_PLANS="${5:-}"
+    [ -z "${6:-}" ] || { echo "too many arguments"; echo "$EXP2_USAGE"; exit 1; }
+    case "$EXP2" in                 # checker, writer, context, writer view, the plans it takes
+        V1)  EXP2_SET="claude-sonnet-5-5 claude-sonnet-5-5 local all qwen" ;;
+        V2)  EXP2_SET="claude-sonnet-5-5 claude-sonnet-5-5 global all qwen" ;;
+        V3)  EXP2_SET="claude-sonnet-5-5 claude-sonnet-5-5 local all oracle" ;;
+        V4)  EXP2_SET="claude-sonnet-5-5 claude-sonnet-5-5 global all oracle" ;;
+        V7)  EXP2_SET="claude-sonnet-5-5 claude-sonnet-5-5 local all api" ;;
+        V1f) EXP2_SET="claude-sonnet-5-5 claude-sonnet-5-5 local failed qwen" ;;
+        *) echo "CELL must be V1, V2, V3, V4, V7 or V1f"; echo "$EXP2_USAGE"; exit 1 ;;
+    esac
+    [ -n "$EXP2_PLANS" ] && [ -f "$EXP2_PLANS" ] || { echo "PLANS_FILE: no such file: $EXP2_PLANS"; echo "$EXP2_USAGE"; exit 1; }
+    EXP2_PLANS="$(cd "$(dirname "$EXP2_PLANS")" && pwd)/$(basename "$EXP2_PLANS")"
+    [ -n "${VINE_QUESTIONS:-}" ] && [ -f "${VINE_QUESTIONS:-}" ] || { echo "set VINE_QUESTIONS to the questions file first"; echo "$EXP2_USAGE"; exit 1; }
+    VINE_QUESTIONS="$(cd "$(dirname "$VINE_QUESTIONS")" && pwd)/$(basename "$VINE_QUESTIONS")"
+    [[ "${VINE_MAX_CHECKS:-}" =~ ^[0-9]+$ ]] || { echo "set VINE_MAX_CHECKS to the agreed limit of checks (no default for exp2)"; echo "$EXP2_USAGE"; exit 1; }
+    [ "$NGPU" = 1 ] || { echo "exp2 runs the execute stage only: GPUS must be 1"; exit 1; }
+    FIRST=execute
+fi
+if [ "$FIRST" = execute ] && [ -z "$EXP2" ] && [ -n "${4:-}" ]; then
     EXEC_MODE="$4"
     case "$EXEC_MODE" in network|sequential|rerun) ;; *) echo "MODE must be network, sequential or rerun: bash hprc/run.sh ACCOUNT 1 execute network|sequential|rerun"; exit 1 ;; esac
     [ -z "${5:-}" ] || { echo "too many arguments: bash hprc/run.sh ACCOUNT 1 execute network|sequential|rerun"; exit 1; }
@@ -138,8 +181,16 @@ EXPORT="$EXPORT,VINE_REPLAN=$REPLAN,VINE_REPLAN_IDS=$REPLAN_IDS"
 # (the network / one-by-one test's mode too: empty for any other run)
 EXPORT="$EXPORT,VINE_EXEC_MODE=$EXEC_MODE"
 EXPORT="$EXPORT,VINE_MAX_CHECKS=${VINE_MAX_CHECKS:-},VINE_REPEAT=$REPEAT,VINE_PROBE=$PROBE"
+# (an Experiment 2 cell's settings too: empty for any other run, so none can leak into one)
+read -r X2_CHECKER X2_WRITER X2_CONTEXT X2_REASONS X2_KIND <<< "${EXP2_SET:-}" || true
+X2_CACHE=""
+[ "$EXP2" != V1f ] || X2_CACHE=V1
+EXPORT="$EXPORT,VINE_EXP2=$EXP2,VINE_EXP2_PLANS=$EXP2_PLANS,VINE_CHECKER_MODEL=${X2_CHECKER:-},VINE_WRITER_MODEL=${X2_WRITER:-}"
+EXPORT="$EXPORT,VINE_CONTEXT=${X2_CONTEXT:-},VINE_WRITER_REASONS=${X2_REASONS:-},VINE_EXP2_CACHE_FROM=$X2_CACHE"
+EXPORT="$EXPORT,VINE_EXP2_PLANS_KIND=${X2_KIND:-}"
 NAME_TAG="${EXEC_MODE:+_$EXEC_MODE}"
 [ -z "$REPLAN" ] || NAME_TAG="_replan"
+[ -z "$EXP2" ] || NAME_TAG="_exp2_$EXP2"
 dep=()
 submit() {   # stage gpus cpus mem time
     local id
@@ -194,6 +245,15 @@ if [ -n "$EXEC_MODE" ]; then
     fi
 fi
 EXEC_WAIT=""
+if [ -n "$EXP2" ]; then
+    echo "  Experiment 2 cell '$EXP2': plans $EXP2_PLANS, questions $VINE_QUESTIONS"
+    echo "  checker $X2_CHECKER, writer $X2_WRITER, $X2_CONTEXT context, the writer sees the reasons of $X2_REASONS results"
+    echo "  into $MRAG_BASE_DIR/parser_runs_faster/exp2_$EXP2; stops before any checker call above $VINE_MAX_CHECKS checks"
+    QUEUE=$(squeue -h -u "$USER" -o "%i %j" 2>/dev/null) || {
+        echo "could not read the queue (squeue failed): nothing submitted -- try again in a minute"; exit 1; }
+    EXEC_WAIT=$(printf '%s\n' "$QUEUE" | awk '$2 ~ /^vine_(retrieval|execute)/ {print $1}' | paste -sd: -)
+    [ -z "$EXEC_WAIT" ] || echo "  it starts only when job(s) $EXEC_WAIT end: the vector store can be open in one job at a time"
+fi
 if [ -n "$REPLAN" ]; then
     echo "  re-plan '$REPLAN': questions ${REPLAN_IDS//:/ } of $VINE_QUESTIONS"
     echo "  into $MRAG_BASE_DIR/parser_runs_faster/replan_$REPLAN"

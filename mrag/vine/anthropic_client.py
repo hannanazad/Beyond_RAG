@@ -69,10 +69,12 @@ __all__ = ["make_ask_anthropic", "cost_usd", "NotInCache", "PRICES_PER_MTOK",
 API_URL = "https://api.anthropic.com/v1/messages"
 API_VERSION = "2023-06-01"
 # Base price per million tokens (input, output), from the model's page.
-PRICES_PER_MTOK = {"claude-sonnet-5-5": (2.0, 10.0)}
+PRICES_PER_MTOK = {"claude-sonnet-5-5": (2.0, 10.0),
+                   "claude-opus-5-5": (4.0, 20.0)}           # changes_128 (checked 8 Dec 2026)
 # Prompt caching, per million tokens: 5-minute cache writes and cache reads
 # (platform.claude.com/docs/en/about-claude/pricing, checked 9 Oct 2026).
-CACHE_PRICES_PER_MTOK = {"claude-sonnet-5-5": (2.5, 0.10)}
+CACHE_PRICES_PER_MTOK = {"claude-sonnet-5-5": (2.5, 0.10),
+                         "claude-opus-5-5": (5.0, 0.20)}     # 5-minute write 1.25x, hit 0.05x
 LIMIT_NOTE = ("The lookup limit for this claim is reached: no more lookups. Reply now with "
               "the JSON object only, using what you have read. If what you have read does "
               "not settle the claim, the status is UNKNOWN.")
@@ -243,7 +245,8 @@ def make_ask_anthropic(model: str = "claude-sonnet-5-5", *, effort: str = "high"
                  call_tool: Optional[Callable[[str, Dict[str, Any]], Any]] = None, *,
                  max_lookups: int = 12,
                  after_answer: Optional[Callable[[str], Optional[str]]] = None,
-                 max_turns: Optional[int] = None):
+                 max_turns: Optional[int] = None,
+                 prefix: str = "", prefix_images: Sequence[str] = ()):
         """A conversation in which the model may look things up.
 
         `call_tool(name, input) -> (text, is_error)` answers one lookup.
@@ -251,12 +254,24 @@ def make_ask_anthropic(model: str = "claude-sonnet-5-5", *, effort: str = "high"
         sent back as the next user message (the reply is then asked again),
         None accepts the reply. Returns (final reply text, transcript).
         """
+        # Experiment 2, global context (changes_128): `prefix` (with `prefix_images`) is the same for
+        # every check of one question, so it goes first, with its own cache mark, and is read from the
+        # API's prompt cache by the question's other checks. Empty: exactly the message as before.
+        assert prefix or not prefix_images, "prefix_images need a prefix text"
+        before = [_prepare_image(p, max_image_edge) for p in (prefix_images or [])] if prefix else []
         pictures = [_prepare_image(p, max_image_edge) for p in (images or [])]
         first: List[Dict[str, Any]] = [
             {"type": "image", "source": {"type": "base64", "media_type": pic["media_type"],
                                          "data": pic["data"]}}
+            for pic in before]
+        if prefix:
+            first.append({"type": "text", "text": prefix, "cache_control": {"type": "ephemeral"}})
+        first += [
+            {"type": "image", "source": {"type": "base64", "media_type": pic["media_type"],
+                                         "data": pic["data"]}}
             for pic in pictures]
         first.append({"type": "text", "text": prompt, "cache_control": {"type": "ephemeral"}})
+        pictures = before + pictures
         tool_defs = [dict(t) for t in tools]
         if tool_defs:
             tool_defs[-1] = {**tool_defs[-1], "cache_control": {"type": "ephemeral"}}
@@ -433,7 +448,10 @@ def cost_usd(calls: Sequence[Dict[str, Any]], model: str = "claude-sonnet-5-5",
     """What these calls cost (replies read back from the reply cache cost
     nothing again). Tokens written to and read from the API's prompt cache are
     priced as such."""
-    p_in, p_out = PRICES_PER_MTOK.get(model, (0.0, 0.0))
+    if model not in PRICES_PER_MTOK:
+        # changes_128: an unknown model used to cost $0 here, so a budget check passed blindly
+        raise KeyError(f"no price for {model!r}: add it to PRICES_PER_MTOK and CACHE_PRICES_PER_MTOK")
+    p_in, p_out = PRICES_PER_MTOK[model]
     p_write, p_read = CACHE_PRICES_PER_MTOK.get(model, (p_in, p_in))
     total = 0.0
     for c in calls:

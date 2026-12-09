@@ -137,6 +137,36 @@ def sample_questions() -> dict:
     raise RuntimeError("the SAMPLE questions are not in notebooks/VINE_Run.ipynb")
 
 
+EXP2_CHECKER_MODEL = "claude-sonnet-5-5"        # the checker of every Experiment 2 cell (hprc/run.sh)
+
+
+def norm_model(name) -> str:
+    """A model name in one form, to compare planners with the checker: lower case, spaces as '-',
+    a date ending (claude-sonnet-5-5-20261201) left out."""
+    s = re.sub(r"[\s.]+", "-", str(name or "").strip().lower())       # "Claude Sonnet 5.5" too
+    return re.sub(r"-\d{8}$", "", s)
+
+
+def exp2_planner(rec: dict) -> str:
+    """Experiment 2: the model that made a plan record, read from the record's own "planner" field.
+    Every record must have one (Qwen's: "Qwen/Qwen3.8-27B-FP8"; the oracle's: the model that wrote
+    its text; hprc/exp2_plan_api.py's: its model). No field is ever taken to mean a model."""
+    p = norm_model((rec or {}).get("planner"))
+    assert p, "a plan record names no planner: every Experiment 2 plan record must say which model made it"
+    return p
+
+
+def exp2_plan_kind(rec: dict) -> str:
+    """Experiment 2: what kind of plan a record holds. oracle: spec.source is "oracle"; qwen: made by
+    VINE's own parse stage (a Qwen planner); api: made by hprc/exp2_plan_api.py (a priced API model)."""
+    if ((rec or {}).get("spec") or {}).get("source") == "oracle":
+        return "oracle"
+    p = norm_model((rec or {}).get("planner"))
+    if p.startswith("qwen"):
+        return "qwen"
+    return "api" if p else "none"
+
+
 class Run:
     """The questions and where this run keeps its results (the notebook's CELL 4)."""
 
@@ -164,6 +194,40 @@ class Run:
             assert len(set(replan_ids)) == len(replan_ids), "VINE_REPLAN_IDS names a question twice"
         else:
             assert not replan_ids, "VINE_REPLAN_IDS is set but VINE_REPLAN is not"
+        # Experiment 2 (changes_128): one cell = fixed plans, executed with the chosen checker, writer,
+        # checker context and writer view, in its own folder (own plans copy and reply cache)
+        self.exp2 = os.environ.get("VINE_EXP2", "").strip()
+        self.exp2_plans = os.environ.get("VINE_EXP2_PLANS", "").strip()
+        self.exp2_cache_from = os.environ.get("VINE_EXP2_CACHE_FROM", "").strip()
+        self.exp2_kind = os.environ.get("VINE_EXP2_PLANS_KIND", "").strip()
+        self.checker_model = os.environ.get("VINE_CHECKER_MODEL", "").strip() or CHECKER_MODEL
+        self.writer_model = os.environ.get("VINE_WRITER_MODEL", "").strip() or self.checker_model
+        self.context = os.environ.get("VINE_CONTEXT", "").strip() or "local"
+        self.writer_reasons = os.environ.get("VINE_WRITER_REASONS", "").strip() or "failed"
+        assert self.context in ("local", "global"), f"VINE_CONTEXT={self.context!r}: local or global"
+        assert self.writer_reasons in ("failed", "all"), f"VINE_WRITER_REASONS={self.writer_reasons!r}: failed or all"
+        if self.exp2:
+            assert re.fullmatch(r"[A-Za-z0-9_-]{1,40}", self.exp2), \
+                f"VINE_EXP2={self.exp2!r}: use letters, digits, - and _ only"
+            assert qfile, "an Experiment 2 cell answers the questions of VINE_QUESTIONS -- set it"
+            assert self.exp2_plans and Path(self.exp2_plans).is_file(), \
+                f"VINE_EXP2_PLANS={self.exp2_plans!r}: give the plans file of this cell"
+            assert not (self.repeat or self.probe or self.pages_file or self.replan), \
+                "an Experiment 2 cell is not a repeat run, a probe, a pages run or a re-plan -- unset those"
+            assert not self.exp2_cache_from or re.fullmatch(r"[A-Za-z0-9_-]{1,40}", self.exp2_cache_from), \
+                f"VINE_EXP2_CACHE_FROM={self.exp2_cache_from!r}: a cell name"
+            assert self.exp2_kind in ("qwen", "oracle", "api"), \
+                f"VINE_EXP2_PLANS_KIND={self.exp2_kind!r}: qwen, oracle or api (hprc/run.sh sets it for each cell)"
+            from mrag.vine import anthropic_client as _ac
+            for m in (self.checker_model, self.writer_model):
+                assert m in _ac.PRICES_PER_MTOK, f"no price for {m}: add it to anthropic_client first"
+        else:
+            assert not self.exp2_plans, "VINE_EXP2_PLANS is set but VINE_EXP2 is not"
+            assert not self.exp2_cache_from, "VINE_EXP2_CACHE_FROM is set but VINE_EXP2 is not"
+            assert not self.exp2_kind, "VINE_EXP2_PLANS_KIND is set but VINE_EXP2 is not"
+            assert (self.checker_model, self.writer_model, self.context, self.writer_reasons) == \
+                (CHECKER_MODEL, CHECKER_MODEL, "local", "failed"), \
+                "VINE_CHECKER_MODEL, VINE_WRITER_MODEL, VINE_CONTEXT and VINE_WRITER_REASONS are for VINE_EXP2 cells"
         if self.pages_file:
             k = os.environ.get("VINE_PAGES", "").strip()
             assert re.fullmatch(r"[1-9][0-9]?", k), f"VINE_PAGES={k!r}: give the pages per question, 1 to 99"
@@ -185,6 +249,8 @@ class Run:
             self.answer_set, self.set_name = json.loads(Path(qfile).read_text()), "sealed"
         else:
             self.answer_set, self.set_name = sample_questions(), "sample"
+        if self.exp2:
+            self.set_name, self.dev = f"exp2_{self.exp2}", []
         if self.replan:
             missing = [q for q in replan_ids if q not in self.answer_set]
             assert not missing, f"VINE_REPLAN_IDS: {missing} are not in {qfile}"
@@ -204,6 +270,8 @@ class Run:
         self.runs = base / f"repeat_{self.repeat}" if self.repeat else base
         if self.replan:                           # its own folder: own model cache, plans and checker cache
             self.runs = base / f"replan_{self.replan}"
+        if self.exp2:                             # its own folder: own plans copy and checker cache
+            self.runs = base / f"exp2_{self.exp2}"
         self.model_cache = self.runs / "model_cache"
         # the folder of the runs before the tuning pin (11-12 Oct), where the probe's prompts are
         self.unpinned_run_name = f"e2e_r{self.retr_commit}_s{self.store_tag}_p{self.instructions_sha[:8]}"
@@ -228,6 +296,45 @@ class Run:
                              "page_retriever_commit": m.get("model_commit_loaded")}
         self.run_dir.mkdir(parents=True, exist_ok=True)
         self.plans_file = self.run_dir / "plans.json"
+        if self.exp2:
+            # the cell's plans are fixed before it runs: checked, then copied in once, never changed after
+            src = Path(self.exp2_plans).read_bytes()
+            self.exp2_plans_sha = hashlib.sha256(src).hexdigest()
+            plans = json.loads(src)
+            missing = [q for q in self.answer_set if q not in plans]
+            assert not missing, f"VINE_EXP2_PLANS has no record for {missing[:5]}"
+            other_text = [q for q in self.answer_set if plans[q].get("question") != self.answer_set[q]]
+            assert not other_text, f"VINE_EXP2_PLANS was made for other question texts: {other_text[:5]}"
+            kinds = {exp2_plan_kind(plans[q]) for q in self.answer_set}
+            assert kinds == {self.exp2_kind}, \
+                f"cell {self.exp2} takes {self.exp2_kind} plans, but VINE_EXP2_PLANS holds {sorted(kinds)}"
+            # Hannan's rule (9 Dec): the planner and the checker are never the same model, in any cell
+            planners = sorted({exp2_planner(plans[q]) for q in self.answer_set})
+            if self.exp2_kind in ("api", "oracle"):          # a model we know (Qwen's plans name Qwen)
+                unknown = [p for p in planners if p not in _ac.PRICES_PER_MTOK]
+                assert not unknown, f"cell {self.exp2}: {self.exp2_kind} plans name planners with no price: {unknown}"
+            assert norm_model(self.checker_model) not in planners, \
+                f"cell {self.exp2}: its plans were made by {planners}, so {self.checker_model} cannot check them"
+            self.exp2_planners = planners
+            self.exp2_questions_sha = hashlib.sha256(Path(qfile).read_bytes()).hexdigest()
+            self.exp2_failed_plans = sorted(q for q in self.answer_set if not plans[q].get("spec"))
+            if self.exp2_cache_from:
+                # a cell that reads another cell's replies (V1f reads V1's) must run that cell's plans
+                other = base / f"exp2_{self.exp2_cache_from}" / self.run_dir.name
+                assert (other / "plans.json").is_file() and (other.parent / "checker_cache").is_dir(), \
+                    f"VINE_EXP2_CACHE_FROM={self.exp2_cache_from}: run that cell first ({other} has no plans or cache)"
+                assert hashlib.sha256((other / "plans.json").read_bytes()).hexdigest() == self.exp2_plans_sha, \
+                    f"cell {self.exp2_cache_from} ran other plans: its replies cannot be reused here"
+                done = vr.load_json(other / f"exec_{self.commit}.json", {})
+                ok = {r["case_id"] for r in done.get("records", []) if not r.get("error")}
+                assert set(self.answer_set) <= ok, \
+                    (f"cell {self.exp2_cache_from} has not answered every question without an error "
+                     f"(at this code commit): {sorted(set(self.answer_set) - ok)[:5]} -- finish it first")
+            if self.plans_file.exists():
+                assert hashlib.sha256(self.plans_file.read_bytes()).hexdigest() == self.exp2_plans_sha, \
+                    f"{self.plans_file} differs from {self.exp2_plans}: this cell was started with other plans"
+            else:
+                self.plans_file.write_bytes(src)
         self.job = os.environ.get("SLURM_JOB_ID", "nojob")
         say(f"code commit {self.commit} | retrieval code {self.retr_commit} | store {self.store_tag} "
             f"| parser instructions {self.instructions_sha[:12]}")
@@ -244,6 +351,10 @@ class Run:
                                        str(self.settings["page_retriever_commit"] or "")[:8]) if x)
             say(f"PAGES RUN: {self.settings['evidence']} (sha256 {self.settings['pages_file_sha256'][:12]}, "
                 f"{who}), evidence file {self.kq_file.name}")
+        if self.exp2:
+            say(f"EXPERIMENT 2 CELL '{self.exp2}': plans {Path(self.exp2_plans).name} (sha256 {self.exp2_plans_sha[:12]}), "
+                f"checker {self.checker_model}, writer {self.writer_model}, context {self.context}, "
+                f"writer sees reasons of {self.writer_reasons} results")
         say(f"run folder: {self.run_dir}")
 
 
@@ -787,31 +898,40 @@ def stage_execute(R: Run) -> int:
         f"VINE_EXEC_MODE={mode!r}: use network, sequential or rerun, or leave it empty"
     assert not (mode and R.pages), "the network / one-by-one test runs on VINE's own evidence, not a pages run"
     assert not (mode and R.replan), "a re-plan's plans run with the plain execute stage (no VINE_EXEC_MODE)"
+    assert not (mode and R.exp2), "an Experiment 2 cell runs with the plain execute stage (no VINE_EXEC_MODE)"
     tag = f"_{mode}" if mode else ""
 
     records = vr.load_json(R.plans_file, {})
     no_plan = [q for q in R.questions if q not in records]
     assert not no_plan, f"no plan yet for {no_plan[:5]} -- the parse stage has not finished"
     fingerprint = ""
-    if mode or R.replan:
+    if mode or R.replan or R.exp2:
         # the same plans in both modes: the fingerprint of every question's plan
         specs = json.dumps({q: records[q].get("spec") for q in sorted(R.questions)}, sort_keys=True)
         fingerprint = hashlib.sha256(specs.encode()).hexdigest()[:12]
-        say(f"{'MODE ' + mode if mode else 'RE-PLAN ' + R.replan}: plans fingerprint {fingerprint} "
+        say(f"{'MODE ' + mode if mode else ('RE-PLAN ' + R.replan if R.replan else 'EXP2 ' + R.exp2)}: plans fingerprint {fingerprint} "
             f"({len(R.questions)} questions)")
-    if R.pages or R.replan:
+    if R.pages or R.replan or R.exp2:
         # the pages run shows the parser far more provisions; stop before the API if the
         # plans grew past what was agreed (VINE_MAX_CHECKS, default 2000: about $52)
         n_checks = sum(len((records[q].get("spec") or {}).get("obligations") or []) for q in R.questions)
         # (the re-plan: 9 big questions, so a lower limit: 600 checks, about $16)
-        cap = os.environ.get("VINE_MAX_CHECKS", "").strip() or ("2000" if R.pages else "600")
+        # (an Experiment 2 cell: no default; the agreed limit is given for each cell)
+        cap = os.environ.get("VINE_MAX_CHECKS", "").strip() or ("2000" if R.pages else "600" if R.replan else "")
         assert cap.isdigit(), f"VINE_MAX_CHECKS={cap!r}: give a whole number of checks"
         cap = int(cap)
-        say(f"plans: {n_checks} checks in all; limit {cap} (about ${cap * 0.026:.0f})")
+        # $0.026 a check was measured with Sonnet; scaled by the checker's input price (a rough guide only)
+        per = 0.026 * ac.PRICES_PER_MTOK[R.checker_model][0] / ac.PRICES_PER_MTOK[CHECKER_MODEL][0]
+        say(f"plans: {n_checks} checks in all; limit {cap} (about ${cap * per:.0f})")
         if n_checks > cap:
-            say(f"STOPPED before any checker call: {n_checks} checks would cost about ${n_checks * 0.026:.0f}. "
+            say(f"STOPPED before any checker call: {n_checks} checks would cost about ${n_checks * per:.0f}. "
                 f"To go ahead, submit the execute stage again with VINE_MAX_CHECKS={n_checks} set.")
             return 1
+    # global context (Experiment 2): every question's Kq is checked before any API call
+    kq_all = vr.load_json(R.kq_file, {}) if R.context == "global" else {}
+    if R.context == "global":
+        no_kq = [q for q in R.questions if q not in kq_all or kq_all[q].get("question") != R.questions[q]]
+        assert not no_kq, f"global context needs Kq for every question; none for {no_kq[:5]} in {R.kq_file.name}"
     assert os.environ.get("ANTHROPIC_API_KEY"), "no Anthropic key (see hprc/README.md)"
 
     say("GPU:", gpu_names())
@@ -821,11 +941,26 @@ def stage_execute(R: Run) -> int:
 
     # a test mode starts with its own empty cache: no reply from any other run is reused
     cache_dir = R.runs / (f"checker_cache{tag}_{R.commit}" if mode else "checker_cache")
+    if R.exp2 and R.exp2_cache_from:              # V1f: V1's replies, so only the writer is new
+        cache_dir = R.runs.parent / f"exp2_{R.exp2_cache_from}" / "checker_cache"
+        say(f"EXP2 {R.exp2}: reads and adds to the reply cache of cell {R.exp2_cache_from} ({cache_dir})")
     if mode:
         say(f"MODE {mode}: reply cache {cache_dir.name} "
             f"({sum(1 for _ in cache_dir.rglob('*') if _.is_file()) if cache_dir.is_dir() else 0} files in it now)")
-    ask0 = ac.make_ask_anthropic(CHECKER_MODEL, effort=CHECKER_EFFORT, max_tokens=CHECKER_MAX_TOKENS,
-                                 cache_dir=str(cache_dir))
+    # V1f reads V1's checker replies only: a reply that is not there is never asked for (it costs
+    # nothing); the check is left open and the cell stops at the end (checker_cache_misses)
+    ask0 = ac.make_ask_anthropic(R.checker_model, effort=CHECKER_EFFORT, max_tokens=CHECKER_MAX_TOKENS,
+                                 cache_dir=str(cache_dir),
+                                 **({"cache_only": True} if R.exp2 and R.exp2_cache_from else {}))
+    # the answer writer (Eq 6): the checker model unless an Experiment 2 cell names another. In a cell
+    # the writer always has its own client (the same reply cache), so the checker's calls are counted
+    # apart from the writer's even when both are the same model.
+    ask_w = ask0 if (R.writer_model == R.checker_model and not R.exp2) else ac.make_ask_anthropic(
+        R.writer_model, effort=CHECKER_EFFORT, max_tokens=CHECKER_MAX_TOKENS, cache_dir=str(cache_dir))
+    if ask_w is not ask0:
+        reply = ask_w('Reply with this JSON object and nothing else: {"ok": true}', [])
+        say("writer probe:", repr(reply[:80]), "|", ask_w.last["finish_reason"], "|", ask_w.last["model"])
+        assert '"ok"' in reply, "the writer model answered, but not with the JSON asked for"
     reply = ask0('Reply with this JSON object and nothing else: {"ok": true}', [])
     say("text probe  :", repr(reply[:80]), "|", ask0.last["finish_reason"], "|", ask0.last["model"])
     assert '"ok"' in reply, "the API answered, but not with the JSON asked for"
@@ -857,9 +992,36 @@ def stage_execute(R: Run) -> int:
     model_options = {"use_pointers": True, "max_pointed_chunks": 8, "max_images": MAX_IMAGES,
                      "labels": True, "use_lookups": True, "max_lookups": 12,
                      "named_exceptions": True, "max_named_exceptions": 6}
+
+    def global_context(qid: str) -> Dict[str, Any]:
+        """Experiment 2, global context: the question and ALL of Kq (its pieces and figures, the
+        evidence direct RAG is given), the same block for every check of the question."""
+        from mrag.vine.model_verifiers import _evidence_block
+        k = kq_all[qid]
+        text, ids = _evidence_block(k.get("chunks") or [], k.get("figures") or [], view)
+        images: List[str] = []
+        labels: List[str] = []
+        no_picture: List[str] = []
+        for f in k.get("figures") or []:                 # Kq's order; at most MAX_IMAGES pictures in all
+            paths = [p for p in (f.get("image_paths") or [f.get("image_path")]) if p and os.path.exists(str(p))]
+            shown = paths[:max(0, MAX_IMAGES - len(images))]
+            for n, path in enumerate(shown, 1):
+                images.append(str(path))
+                labels.append(f"picture {len(images)}: {f.get('figure_id')}"
+                              + (f", sheet {n} of {len(paths)}" if len(paths) > 1 else ""))
+            if len(shown) < len(paths) or not paths:
+                no_picture.append(f"{f.get('figure_id')}" + (f" (sheets {len(shown) + 1}-{len(paths)})" if shown else ""))
+        head = ("THE QUESTION THIS CHECK IS PART OF (for context: you check only the ONE claim given "
+                f"further below)\n{R.questions[qid]}\n\n"
+                "ALL THE EVIDENCE RETRIEVED FOR THIS QUESTION (any of it may be cited by its id)\n"
+                + (("Pictures above, in order: " + "; ".join(labels) + ".\n") if labels else "")
+                + (("No picture is shown of: " + "; ".join(no_picture) + " (their captions only).\n")
+                   if no_picture else ""))
+        return {"text": head + text, "images": images, "ids": ids,
+                "chunks": list(k.get("chunks") or []), "figures": list(k.get("figures") or [])}
     exec_file = R.run_dir / f"exec_{R.commit}{tag}.json"
     manifest = {"commit": R.commit, "plans_file": str(R.plans_file), "instructions_sha256": R.instructions_sha,
-                "checker_model": CHECKER_MODEL, "checker_effort": CHECKER_EFFORT,
+                "checker_model": R.checker_model, "checker_effort": CHECKER_EFFORT,
                 "checker_max_tokens": CHECKER_MAX_TOKENS, "checker_temperature": "not settable (model default)",
                 "model_options": model_options, "hand_over": True, "kq_file": R.kq_file.name,
                 "checker_tools": tools_digest(TOOL_SPECS),
@@ -870,38 +1032,63 @@ def stage_execute(R: Run) -> int:
                 # Eq 6 (S3.4): the checker model writes the answer from the
                 # certificates, after the decision is fixed; the composed text
                 # is kept in answer.provenance.template_text
-                "answer_writer": CHECKER_MODEL,
+                "answer_writer": R.writer_model,
+                "checker_context": R.context, "writer_sees_reasons_of": R.writer_reasons,
                 "evidence": R.settings if R.pages else "Kq (VINE's own retrieval)",
                 "machine": "FASTER", "slurm_job": R.job}
     if mode:
         manifest.update({"exec_mode": mode, "checker_cache": cache_dir.name, "plans_fingerprint": fingerprint})
     if R.replan:
         manifest.update({"replan": R.replan, "checker_cache": cache_dir.name, "plans_fingerprint": fingerprint})
+    if R.exp2:
+        manifest.update({"exp2_cell": R.exp2, "exp2_plans": Path(R.exp2_plans).name,
+                         "exp2_cache_from": R.exp2_cache_from or None, "exp2_plans_kind": R.exp2_kind,
+                         "exp2_questions_sha256": R.exp2_questions_sha, "exp2_failed_plans": R.exp2_failed_plans,
+                         "exp2_planners": R.exp2_planners,
+                         # replies copied into this cell's cache before it started (hprc/exp2_seed_cache.py)
+                         "exp2_cache_seed": vr.load_json(R.runs / "checker_cache_seed.json", None),
+                         "exp2_plans_sha256": R.exp2_plans_sha, "checker_cache": cache_dir.name,
+                         "plans_fingerprint": fingerprint})
     vr.save_json(R.run_dir / f"exec_manifest_{R.commit}{tag}.json", manifest)
 
     def run_case(qid: str) -> dict:
         q = R.questions[qid]
         plan = plans[qid]
-        n0 = len(ask0.calls)
+        n0, nw = len(ask0.calls), len(ask_w.calls)
         t0 = time.time()
         if plan["net"] is None or plan["problems"]:
             rec = ec.make_exec_record(qid, q, plan["spec"], plan["net"], None, None, [], 0.0, None)
             if mode:
                 rec["exec_mode"] = mode
             return rec
+        opts = ({**model_options, "global_context": global_context(qid)} if R.context == "global"
+                else model_options)
         verifiers = build_verifiers(tables=table_list, kg=kg, retriever=retriever, ask=ask0,
-                                    query=q, hand_over=True, model_options=model_options)
+                                    query=q, hand_over=True, model_options=opts)
         # rerun: exactly as the plain stage runs a plan (no mode); only the cache and files differ
         trace = execute(plan["net"], verifiers, mode=None if mode in ("", "rerun") else mode)
         t1 = time.time()
         # Eq 6: a = f_LM(q, C*, Pi_q). The decision, citations and confidence
         # come from the certificates; the model only writes the prose, and if
         # it fails the composed text stands.
-        answer = write_answer(q, plan["net"], trace, verbalize=ask0)
+        answer = write_answer(q, plan["net"], trace, verbalize=ask_w,
+                              **({"all_reasons": True} if R.writer_reasons == "all" else {}))
         t2 = time.time()
+        writer_calls = ask_w.calls[nw:] if ask_w is not ask0 else []
         rec = ec.make_exec_record(qid, q, plan["spec"], plan["net"], trace, answer,
-                                  ask0.calls[n0:], time.time() - t0, None)
-        rec["cost_usd"] = ac.cost_usd(ask0.calls[n0:], CHECKER_MODEL)
+                                  ask0.calls[n0:] + writer_calls, time.time() - t0, None)
+        rec["cost_usd"] = (ac.cost_usd(ask0.calls[n0:], R.checker_model)
+                           + (ac.cost_usd(writer_calls, R.writer_model) if writer_calls else 0.0))
+        if R.exp2:
+            # what the answer cost to make, replies read back from a reply cache included (comparable
+            # across cells, and across a restart), and how many checker replies were new
+            rec["cost_usd_all_calls"] = (ac.cost_usd(ask0.calls[n0:], R.checker_model, only_new=False)
+                                         + (ac.cost_usd(writer_calls, R.writer_model, only_new=False)
+                                            if writer_calls else 0.0))
+            rec["new_checker_calls"] = sum(1 for c in ask0.calls[n0:] if not c.get("cached"))
+            # checks left open because their reply was not in the reply cache read (V1f only)
+            rec["checker_cache_misses"] = sum(
+                1 for c in trace.store.all() if "NotInCache" in json.dumps(c.provenance or {}, default=str))
         if mode:
             rec.update({"exec_mode": mode, "op_seconds": dict(trace.op_seconds),
                         "ops_seconds_sum": trace.total_op_seconds(),
@@ -910,6 +1097,13 @@ def stage_execute(R: Run) -> int:
                         "calls_from_cache": sum(1 for c in ask0.calls[n0:] if c.get("cached"))})
         return rec
 
+    if R.exp2:
+        before = vr.load_json(exec_file, {}).get("manifest") or {}
+        keys = ("checker_model", "answer_writer", "checker_context", "writer_sees_reasons_of",
+                "exp2_plans_sha256", "exp2_questions_sha256", "exp2_cache_from", "exp2_cache_seed")
+        changed = [k for k in keys if before and before.get(k) != manifest.get(k)]
+        assert not changed, (f"{exec_file.name} was made with other settings ({', '.join(changed)}): "
+                             f"its answers cannot be mixed with these -- use a new cell folder")
     done = {r["case_id"]: r for r in vr.load_json(exec_file, {}).get("records", [])
             if r["case_id"] in R.questions and r.get("question") == R.questions[r["case_id"]]
             and vr.same_json(r.get("spec"), records[r["case_id"]].get("spec")) and not r.get("error")}
@@ -938,7 +1132,8 @@ def stage_execute(R: Run) -> int:
     if dev_exec:
         say("\n=== DEV ===")
         ec.print_exec_summary(ec.summarize_execution([r for r in dev_exec if not r.get("error")]))
-    say(f"cost of new checker calls in this job: ${ac.cost_usd(ask0.calls, CHECKER_MODEL):.3f}\n")
+    say(f"cost of new checker calls in this job: ${ac.cost_usd(ask0.calls, R.checker_model):.3f}"
+        + (f" | writer: ${ac.cost_usd(ask_w.calls, R.writer_model):.3f}" if ask_w is not ask0 else "") + "\n")
     for r in dev_exec:
         if r.get("error"):
             say("=" * 110)
@@ -966,6 +1161,22 @@ def stage_execute(R: Run) -> int:
         "plans": {q: records[q] for q in R.questions}, "executions": {q: done[q] for q in R.questions}})
     say("\nsaved ->", answers_file)
     say("saved ->", result_file)
+    if R.exp2 and R.exp2_cache_from:
+        # every answer of the cell, those of earlier jobs too: running the job again must not pass the stop
+        missed = {q: done[q].get("checker_cache_misses") for q in R.questions
+                  if q in done and done[q].get("checker_cache_misses")}
+        if missed:
+            say(f"\nSTOPPED: {sum(missed.values())} checker replies were not in cell {R.exp2_cache_from}'s cache "
+                f"({sorted(missed)[:5]}): those checks were left open (nothing was paid for them), so this cell "
+                f"is not V1's checks with another writer. Do not use it; tell Claude.")
+            return 1
+        fresh = {q: done[q].get("new_checker_calls") for q in R.questions
+                 if q in done and done[q].get("new_checker_calls")}
+        if fresh:
+            say(f"\nSTOPPED: {sum(fresh.values())} checker replies were not in cell {R.exp2_cache_from}'s cache "
+                f"({sorted(fresh)[:5]}): those checks were made again, so this cell is not V1's checks with "
+                f"another writer. Do not use it; tell Claude.")
+            return 1
     errors = [q for q in R.questions if done[q].get("error")]
     if errors:
         say(f"\n{len(errors)} questions stopped with an error: {errors}. Submit the execute stage again; "
@@ -1015,6 +1226,10 @@ def main() -> int:
     if bool(R.probe) != (args.stage == "probe"):
         say("STOPPED: the probe stage runs with VINE_PROBE set, and only then -- "
             "submit it with: bash hprc/run.sh ACCOUNT 4 probe NAME")
+        return 2
+    if R.exp2 and args.stage != "execute":
+        say(f"STOPPED: an Experiment 2 cell (VINE_EXP2={R.exp2}) runs the execute stage only, on the plans of "
+            f"VINE_EXP2_PLANS, not {args.stage}")
         return 2
     if R.replan and args.stage not in ("parse", "execute"):
         say(f"STOPPED: a re-plan (VINE_REPLAN={R.replan}) runs the parse and execute stages only, not "

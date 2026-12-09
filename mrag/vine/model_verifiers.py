@@ -620,7 +620,18 @@ def _make(kind: str, ask: Ask, retriever=None, query: str = "",
           use_pointers: bool = True, max_pointed_chunks: int = 8,
           max_images: int = 4, labels: bool = True,
           use_lookups: bool = True, max_lookups: int = DEFAULT_MAX_LOOKUPS,
-          named_exceptions: bool = True, max_named_exceptions: int = 6):
+          named_exceptions: bool = True, max_named_exceptions: int = 6,
+          global_context: Optional[Dict[str, Any]] = None):
+    """global_context (Experiment 2, changes_128): {"text": str, "images": [paths], "ids": [ids],
+    "chunks": [records], "figures": [records]} -- the question and ALL the evidence retrieved for it
+    (Kq, what a direct answer is given). Every check of the question then sees it before its own
+    prompt and may cite its ids; its records are known to the lookups (so the exception check sees
+    them) and to the evidence and heading rules, exactly as if the checker had opened them. None: as
+    before (the checker sees the obligation, the facts, earlier results and its own evidence only)."""
+    gc = dict(global_context or {})
+    if gc:
+        assert str(gc.get("text") or "").strip(), "global_context needs its text"
+        assert use_lookups, "global context is sent as a cached prefix of the lookup conversation"
     view: Optional[ManualView] = None
     if retriever is not None and labels:
         try:
@@ -699,11 +710,15 @@ def _make(kind: str, ask: Ask, retriever=None, query: str = "",
             op, chunks, figures, established, given, view=view,
             lookups=int(max_lookups) if tools_on else 0,
             search=bool(looks is not None and looks.view.search is not None))
+        if gc:
+            assert tools_on, "global context needs the lookup conversation (labels, lookups and converse)"
+            allowed = list(dict.fromkeys(list(allowed) + [str(i) for i in gc.get("ids") or []]))
         started_with = list(allowed)
 
         images: List[str] = []
         images_left_out: List[str] = []
         images_missing: List[str] = []
+        in_prefix = set(str(x) for x in (gc.get("images") or [])) if gc else set()
         if with_images:
             for f in figures:
                 for path in (f.get("image_paths") or [f.get("image_path")]):
@@ -712,6 +727,8 @@ def _make(kind: str, ask: Ask, retriever=None, query: str = "",
                     if not os.path.exists(str(path)):
                         images_missing.append(str(path))
                         continue
+                    if str(path) in in_prefix:
+                        continue                  # already shown above, in the question's own block
                     if len(images) < max_images:
                         images.append(str(path))
                     else:
@@ -722,7 +739,8 @@ def _make(kind: str, ask: Ask, retriever=None, query: str = "",
         reask: Dict[str, Any] = {}
         try:
             if looks is not None:
-                looks.show(chunks)
+                # global context: Kq's pieces count as shown (the exception check, evidence, headings)
+                looks.show(list(chunks) + (list(gc.get("chunks") or []) if gc else []))
 
                 def allowed_now() -> List[str]:
                     return list(dict.fromkeys(list(allowed) + list(looks.shown)))
@@ -735,10 +753,13 @@ def _make(kind: str, ask: Ask, retriever=None, query: str = "",
 
                 raw, transcript = converse(
                     prompt, images, looks.specs(), looks.run, max_lookups=int(max_lookups),
-                    after_answer=after_answer)
+                    after_answer=after_answer,
+                    **({"prefix": gc["text"], "prefix_images": list(gc.get("images") or [])} if gc else {}))
                 allowed = allowed_now()
                 seen_chunks = list(looks.shown.values())
                 chunks = _merge_by_id(chunks, seen_chunks, "chunk_id")
+                if gc:
+                    figures = _merge_by_id(figures, list(gc.get("figures") or []), "figure_id")
             else:
                 raw = ask(prompt, images)
                 while True:

@@ -432,8 +432,18 @@ def parts_of_question(net: Network, trace: ExecutionTrace) -> List[Dict[str, Any
     return out
 
 
-def build_answer_prompt(query: str, net: Network, trace: ExecutionTrace) -> str:
-    """The prompt for Eq 6. It states the decision; it does not ask for one."""
+def _reason_line(cert: Certificate) -> str:
+    r = str(cert.provenance.get("reason") or "").strip()
+    return f"\n  the checker's reason: {r[:600]}" if r else ""
+
+
+def build_answer_prompt(query: str, net: Network, trace: ExecutionTrace,
+                        all_reasons: bool = False) -> str:
+    """The prompt for Eq 6. It states the decision; it does not ask for one.
+
+    all_reasons (Experiment 2, changes_128): show the checker's reason under EVERY result the
+    decision rests on, not only under those found FALSE. A check that finds a value or a class
+    (an oracle check carries none in its claim) can only pass it on in its reason. False: as before."""
     f = _facts(net, trace)
     terminal: Optional[Certificate] = f["terminal"]
     status = (terminal.status if terminal else Status.UNKNOWN).value
@@ -444,6 +454,9 @@ def build_answer_prompt(query: str, net: Network, trace: ExecutionTrace) -> str:
     state_of = {op.id: op.produces for op in net.operations}
     failing = {c.obligation_id for c in f["found_false"]}     # never both "set aside" and a reason it fails
 
+    # all_reasons: a reason already printed below (WHY IT DOES NOT HOLD, NON-CONFORMANCE) is not repeated
+    reason_below = ({id(c) for c in f["found_false"]}
+                    | {id(c) for c in f["support"] if c.non_conformance()}) if all_reasons else set()
     lines: List[str] = []
     for cert in f["support"]:
         ids = ", ".join(e.id for e in cert.evidence if e.type != "given") or "no evidence"
@@ -459,7 +472,9 @@ def build_answer_prompt(query: str, net: Network, trace: ExecutionTrace) -> str:
                         if cert.status is Status.FALSE and state_of.get(cert.obligation_id) in excused
                         and cert.obligation_id not in failing else "")
                      + (f"\n  not decided: {why_open(cert, cert.obligation_id, trace)}"
-                        if cert.status is Status.UNKNOWN else ""))
+                        if cert.status is Status.UNKNOWN else "")
+                     + (_reason_line(cert) if all_reasons and cert.status is not Status.UNKNOWN
+                        and id(cert) not in reason_below else ""))
 
     if status == "UNKNOWN":
         guidance = (
@@ -588,13 +603,15 @@ def build_answer_prompt(query: str, net: Network, trace: ExecutionTrace) -> str:
                   + "\n".join(f"- {op.claim}  [{op.normative_authority.value}]  ({trace.skipped[op.id]})"
                                for op in not_run)]
     parts += ["", guidance, "",
-              "Cite evidence by the ids shown. Cite nothing else."]
+              "Cite evidence by the ids shown. Cite nothing else."
+              + (" An id named only inside a checker's reason, and on no evidence line, is not one "
+                 "to cite." if all_reasons else "")]
     return "\n".join(parts)
 
 
 def answer(query: str, net: Network, trace: ExecutionTrace,
            verbalize: Optional[Callable[[str, List[str]], str]] = None,
-           ) -> Answer:
+           all_reasons: bool = False) -> Answer:
     """Eq 6. Compose the answer, optionally having a model write the prose.
 
     The status, citations and confidence come from the certificates either
@@ -613,7 +630,7 @@ def answer(query: str, net: Network, trace: ExecutionTrace,
     if verbalize is None:
         return base
 
-    prompt = build_answer_prompt(query, net, trace)
+    prompt = build_answer_prompt(query, net, trace, all_reasons=all_reasons)
     # the composed text is kept beside the model's, so the two can be read
     # side by side and the model's prose checked against the certificates
     base.provenance["template_text"] = base.text
