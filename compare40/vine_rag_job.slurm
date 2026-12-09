@@ -17,6 +17,11 @@ source "$REPO/hprc/env.sh"
 : "${VR_TAG:?VR_TAG is not set -- submit with compare40/run_vine_rag_grace.sh}"
 : "${VR_KQ:?VR_KQ is not set -- submit with compare40/run_vine_rag_grace.sh}"
 VR_IMAGES="${VR_IMAGES:-4}"                  # figure pictures a question (the launcher's MAX_IMAGES)
+VR_VARIANT="${VR_VARIANT:-rag}"              # Experiment 2 (changes_128): rag (default), cot, checklist, plan_only, closed_book
+VR_CHECKLISTS="${VR_CHECKLISTS:-}"
+case "$VR_VARIANT" in rag|cot|closed_book) [ -z "$VR_CHECKLISTS" ] || { echo "STOPPED: no check lists for $VR_VARIANT"; exit 1; } ;;
+    checklist|plan_only) [ -s "$VR_CHECKLISTS" ] || { echo "STOPPED: $VR_VARIANT needs VR_CHECKLISTS"; exit 1; } ;;
+    *) echo "STOPPED: VR_VARIANT must be rag, cot, checklist, plan_only or closed_book: $VR_VARIANT"; exit 1 ;; esac
 [[ "$VR_IMAGES" =~ ^[0-9]+$ ]] && [ "$VR_IMAGES" -ge 1 ] && [ "$VR_IMAGES" -le 20 ] || { echo "STOPPED: VR_IMAGES must be 1 to 20: $VR_IMAGES"; exit 1; }
 
 echo "job $SLURM_JOB_ID | tag $VR_TAG | up to $VR_IMAGES figure pictures a question | node $(hostname) | $(date '+%Y-%m-%d %H:%M:%S')"
@@ -64,7 +69,8 @@ echo "evidence sha256 $(sha256sum "$KQ" | cut -c1-12)"
 echo; echo "===== VINE as plain RAG, Sonnet 5.5 ====="
 set +e
 "$RETR_ENV/bin/python" -u compare40/run_vine_rag.py --kq "$KQ" --questions "$VR_QUESTIONS" \
-    --models claude-sonnet-5-5 --tag "$VR_TAG" --max-images "$VR_IMAGES"
+    --models claude-sonnet-5-5 --tag "$VR_TAG" --max-images "$VR_IMAGES" \
+    --variant "$VR_VARIANT" ${VR_CHECKLISTS:+--checklists "$VR_CHECKLISTS"}
 RC=$?
 set -e
 echo; echo "VINE as plain RAG exit $RC | $(date '+%Y-%m-%d %H:%M:%S')"

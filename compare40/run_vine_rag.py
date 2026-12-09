@@ -38,6 +38,23 @@ GEMS-RAG's instructions and few-shot examples are left exactly as GEMS-RAG print
 
 Output: $SCRATCH/Beyond_RAG/compare40_runs/vine_rag/answers_<tag>.jsonl, one line per
 answer: the evidence ids, the images, the prompt's SHA-256, the usage and the timing.
+--variant (Experiment 2, changes_128; default rag, which changes nothing):
+  rag          as above (V5)
+  cot          GEMS-RAG's own step-by-step answer style ("cot": a Reasoning section before the
+               Direct Answer) in place of its few-shot style, same evidence (V6)
+  checklist    as rag, plus the question's whole oracle plan as text (--checklists), printed after the
+               text evidence (V8)
+  plan_only    the question and its plan text, with no evidence and no pictures (leak test)
+  closed_book  the question alone, with no evidence and no pictures (leak test baseline)
+The plan text gives the facts, the checks (rule level, type, manual pointers), which checks wait for
+which, the guards, the final merge and which checks answer each ask; it states no result. It is the
+whole plan (cells/plantext_oracle60.json), not a reduced check list. (VINE's own checker sees one check at
+a time, with the text of the paragraphs it points to; here the writer sees the whole plan at once.)
+plan_only and closed_book add one note to the question's block: there is no manual text, so answer
+from what you know of the MUTCD (and the plan) rather than stop. Without it GEMS-RAG's rules
+("answer using ONLY its own evidence") would make nearly every answer a refusal, and the leak test
+would measure nothing. A variant other than rag needs a --tag that ends in _<variant>, so two
+variants never share one answers file.
 Run again, it skips an answer already made from the same prompt and makes it again if
 the prompt changed (a new line; the last line of a (model, question) counts).
 A missing image file stops the run (as in run_gems_rag.py).
@@ -71,6 +88,13 @@ MAX_IMAGES_ALLOWED = 20          # --max-images at most this: Claude's full-size
 MAX_IMAGE_BYTES = int(3.7 * 1024 * 1024)        # as compare40/run_visrag.py
 MAX_REQUEST_IMAGE_BYTES = 24 * 1024 * 1024      # as compare40/run_visrag.py
 GROUP_ORDER = ("Standard", "Guidance", "Option", "Support")   # GEMS-RAG's order; others after
+VARIANTS = ("rag", "cot", "checklist", "plan_only", "closed_book")     # Experiment 2 (changes_128)
+CHECKLIST_HEAD = ("Plan for this question (the facts, the checks to make with their rule levels and manual "
+                  "pointers, which checks depend on which, and which checks answer each part of the question; "
+                  "it states no results):\n")
+NO_EVIDENCE_NOTE = ("Note for this question: no manual text and no pictures are given. Answer from what you "
+                    "know of the MUTCD 11th Edition{and_list}; do not stop because the evidence is missing. "
+                    "Cite sections by number only where you are sure of them.\n\n")
 
 
 def now() -> str:
@@ -120,8 +144,20 @@ def main() -> int:
     ap.add_argument("--local-max-len", type=int, default=0, help="that server's window (--max-model-len)")
     ap.add_argument("--max-images", type=int, default=MAX_IMAGES,
                     help=f"image files a question, 1 to {MAX_IMAGES_ALLOWED} (default {MAX_IMAGES}, VINE's checkers' limit)")
+    ap.add_argument("--variant", default="rag", choices=VARIANTS,
+                    help="Experiment 2: rag (default), cot, checklist, plan_only or closed_book")
+    ap.add_argument("--checklists", default="", help="JSON {question id: plan text}, for checklist and plan_only")
     args = ap.parse_args()
     assert bool(args.local_server) == bool(args.local_max_len), "--local-server needs --local-max-len"
+    assert bool(args.checklists) == (args.variant in ("checklist", "plan_only")), \
+        "--checklists is given for --variant checklist or plan_only, and only then"
+    assert args.variant == "rag" or args.tag.endswith(f"_{args.variant}"), \
+        f"--variant {args.variant} needs a --tag that ends in _{args.variant} (its own answers file)"
+    checklists = json.loads(Path(args.checklists).read_text()) if args.checklists else {}
+    empty = [q for q, t in checklists.items() if not str(t or "").strip()]
+    assert not empty, f"empty check lists in {args.checklists}: {empty[:5]}"
+    checklists_sha = hashlib.sha256(Path(args.checklists).read_bytes()).hexdigest() if args.checklists else ""
+    no_evidence = args.variant in ("plan_only", "closed_book")
     assert 1 <= args.max_images <= MAX_IMAGES_ALLOWED, f"--max-images must be 1 to {MAX_IMAGES_ALLOWED}"
 
     scratch = Path(os.environ["SCRATCH"])
@@ -136,6 +172,7 @@ def main() -> int:
     questions = json.loads(Path(args.questions).read_text())
     ids = [q.strip() for q in args.only.split(",") if q.strip()] or list(questions)
     for qid in ids:
+        assert not checklists or qid in checklists, f"{qid} has no check list in {args.checklists}"
         assert qid in kq, f"{qid} has no VINE evidence in {kq_path.name}: run VINE's retrieval stage first"
         assert kq[qid]["question"] == questions[qid], f"{qid}: VINE's evidence was found for a different text"
     print(f"VINE evidence : {kq_path} ({len(ids)} questions)"
@@ -198,8 +235,17 @@ def main() -> int:
             cites = super()._format_allowed_cites(chunks, used_visuals)
             return cites + [c for c in self.figure_cites if c not in cites]
 
+        checklist: str = ""            # Experiment 2: set for each question in checklist and plan_only
+
+        no_evidence: bool = False      # Experiment 2: plan_only and closed_book
+
         def _question_and_evidence_block(self, question, evidence_text, visual_lines, allowed_cites):
             block = VLM._question_and_evidence_block(question, evidence_text, visual_lines, allowed_cites)
+            if self.no_evidence:
+                block = NO_EVIDENCE_NOTE.format(and_list=" and the plan below" if self.checklist else "") + block
+            if self.checklist:
+                block = block.replace("Allowed citations (use ONLY", CHECKLIST_HEAD + self.checklist.strip()
+                                      + "\n\nAllowed citations (use ONLY", 1)
             if not self.figure_lines:
                 return block
             listing = "Figures and tables in the evidence:\n" + "\n".join(self.figure_lines) + "\n\n"
@@ -250,7 +296,7 @@ def main() -> int:
                 if r.get("status") == "ok":
                     done[(r["model_id"], r["question_id"])] = r.get("prompt_sha256")
 
-    CFG.set_answer_style("fewshot")
+    CFG.set_answer_style("cot" if args.variant == "cot" else "fewshot")
     models = [m.strip() for m in args.models.split(",") if m.strip()]
     n_err = 0
     with out_file.open("a", encoding="utf-8") as w:
@@ -265,6 +311,10 @@ def main() -> int:
                 question = questions[qid]
                 chunks = pieces(qid)
                 figs, missing, vlm.figure_lines, vlm.figure_cites = figures(qid)
+                vlm.checklist = checklists.get(qid, "")
+                vlm.no_evidence = no_evidence
+                if no_evidence:                     # plan_only / closed_book: the question (and list) only
+                    chunks, figs, missing, vlm.figure_lines, vlm.figure_cites = [], [], [], [], []
                 if missing:
                     raise RuntimeError(f"{qid}: {len(missing)} image file(s) of VINE's evidence not found, "
                                        f"e.g. {missing[:3]}")
@@ -283,6 +333,10 @@ def main() -> int:
                 if args.max_images != MAX_IMAGES:
                     rec["max_images"] = args.max_images
                     rec["image_forms"] = [f.get("form") for f in figs]
+                if args.variant != "rag":
+                    rec.update({"variant": args.variant, "checklists_sha256": checklists_sha,
+                                "checklist_sha256": hashlib.sha256(vlm.checklist.encode()).hexdigest()
+                                if vlm.checklist else ""})
                 answer, err, t0 = "", None, time.time()
                 mark, rmark = (len(local.calls), len(local.reasoning)) if local else (0, 0)
                 for attempt in range(1, 4):                 # GEMS-RAG's runner: 3 tries, 8 s back-off

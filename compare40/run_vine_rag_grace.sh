@@ -1,7 +1,7 @@
 #!/bin/bash
 # compare40/run_vine_rag_grace.sh -- submit "VINE as plain RAG" on Grace, for any question file.
 #
-#   bash compare40/run_vine_rag_grace.sh ACCOUNT QUESTIONS_FILE [MAX_IMAGES]
+#   bash compare40/run_vine_rag_grace.sh ACCOUNT QUESTIONS_FILE [MAX_IMAGES [VARIANT [CHECKLISTS_FILE]]]
 #
 #   ACCOUNT         your project account number (the `myproject` command shows it; Grace: 132692299628)
 #   QUESTIONS_FILE  {id: question text}, the same file VINE's retrieval stage read
@@ -10,6 +10,10 @@
 #                   (default 4, VINE's checkers' limit; then nothing changes). With another
 #                   number the answers go to their own file (TAG ends in _img<N>), and
 #                   before submitting this prints how many pictures the questions have.
+#   VARIANT         Experiment 2 (changes_128): rag (default, nothing changes), cot, checklist,
+#                   plan_only or closed_book (compare40/run_vine_rag.py says what each is). Any
+#                   other than rag adds _<VARIANT> to TAG. checklist and plan_only need
+#                   CHECKLISTS_FILE ({id: check list}), under $SCRATCH.
 #
 # The system is the one of the 40-question comparison (compare40/README.md, system 2):
 # VINE's own evidence (Kq), whole, given to the answer model in ONE call with GEMS-RAG's
@@ -27,12 +31,20 @@
 # "sonnet_" + the question file's name (+ "_img<N>" with MAX_IMAGES). The same command again answers only the
 # questions that have no answer yet. The key is always read from $VINE_HOME/anthropic_key.
 set -euo pipefail
-USAGE="usage: bash compare40/run_vine_rag_grace.sh ACCOUNT QUESTIONS_FILE [MAX_IMAGES]"
+USAGE="usage: bash compare40/run_vine_rag_grace.sh ACCOUNT QUESTIONS_FILE [MAX_IMAGES [VARIANT [CHECKLISTS_FILE]]]"
 KQ_FILE_NAME="kq_r4299665_s0c3805.json"          # full VINE's evidence file, and no other
-[ $# -eq 2 ] || [ $# -eq 3 ] || { echo "$USAGE"; exit 1; }
+[ $# -ge 2 ] && [ $# -le 5 ] || { echo "$USAGE"; exit 1; }
 ACCT="$1"
 QFILE="$2"
 IMAGES="${3:-4}"
+VARIANT="${4:-rag}"
+CHECKLISTS="${5:-}"
+case "$VARIANT" in
+    rag|cot|closed_book) [ -z "$CHECKLISTS" ] || { echo "no CHECKLISTS_FILE for VARIANT $VARIANT"; echo "$USAGE"; exit 1; } ;;
+    checklist|plan_only) [ -n "$CHECKLISTS" ] && [ -s "$CHECKLISTS" ] || { echo "VARIANT $VARIANT needs CHECKLISTS_FILE"; echo "$USAGE"; exit 1; }
+                         CHECKLISTS="$(cd "$(dirname "$CHECKLISTS")" && pwd)/$(basename "$CHECKLISTS")" ;;
+    *) echo "VARIANT must be rag, cot, checklist, plan_only or closed_book: $VARIANT"; echo "$USAGE"; exit 1 ;;
+esac
 [[ "$ACCT" =~ ^[0-9]+$ ]] || { echo "ACCOUNT must be a number: $ACCT"; exit 1; }
 [[ "$IMAGES" =~ ^[0-9]+$ ]] && [ "$IMAGES" -ge 1 ] && [ "$IMAGES" -le 20 ] || { echo "MAX_IMAGES must be 1 to 20: $IMAGES"; exit 1; }
 IMAGES=$((10#$IMAGES))
@@ -40,12 +52,18 @@ QDIR="$(cd "$(dirname "$QFILE")" 2>/dev/null && pwd)" || { echo "no such folder:
 QFILE="$QDIR/$(basename "$QFILE")"
 [ -f "$QFILE" ] && [ -s "$QFILE" ] || { echo "the question file is missing or empty: $QFILE"; exit 1; }
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-[[ "$QFILE$REPO" != *,* ]] || { echo "the paths must not contain a comma: $QFILE $REPO"; exit 1; }
+[[ "$QFILE$REPO$CHECKLISTS" != *,* ]] || { echo "the paths must not contain a comma: $QFILE $REPO $CHECKLISTS"; exit 1; }
 source "$REPO/hprc/env.sh"
 case "$QFILE" in
     "$SCRATCH"/*) ;;
     *) echo "the question file must be under \$SCRATCH (the compute node must see it): $QFILE"; exit 1 ;;
 esac
+if [ -n "$CHECKLISTS" ]; then
+    case "$CHECKLISTS" in
+        "$SCRATCH"/*) ;;
+        *) echo "the check list file must be under \$SCRATCH (the compute node must see it): $CHECKLISTS"; exit 1 ;;
+    esac
+fi
 KQ="$MRAG_BASE_DIR/parser_runs_faster/$KQ_FILE_NAME"
 [ -x "$RETR_ENV/bin/python" ] || { echo "the retrieval environment is missing: $RETR_ENV"; exit 1; }
 [ -s "$VINE_HOME/anthropic_key" ] || { echo "no Anthropic key in \$VINE_HOME/anthropic_key"; exit 1; }
@@ -84,6 +102,7 @@ PY
 STEM="$(basename "$QFILE" .json)"
 TAG="sonnet_${STEM//[^A-Za-z0-9_]/_}"
 [ "$IMAGES" -eq 4 ] || TAG="${TAG}_img$IMAGES"
+[ "$VARIANT" = rag ] || TAG="${TAG}_$VARIANT"
 # two of these jobs would ask (and pay for) every question twice
 sq=$(squeue -h -u "$USER" -o "%i %j") || { echo "squeue failed; try again in a minute"; exit 1; }
 other=$(grep -E " vine_rag_" <<<"$sq" || true)
@@ -92,7 +111,7 @@ LOG="$VINE_HOME/logs"; mkdir -p "$LOG"
 cd "$REPO"
 unset ANTHROPIC_API_KEY                          # the job reads the key file, never this shell's key
 id=$(sbatch --parsable --account="$ACCT" --job-name="vine_rag_$TAG" --partition=short \
-     --export="ALL,VINE_REPO=$REPO,VR_QUESTIONS=$QFILE,VR_TAG=$TAG,VR_KQ=$KQ,VR_IMAGES=$IMAGES" \
+     --export="ALL,VINE_REPO=$REPO,VR_QUESTIONS=$QFILE,VR_TAG=$TAG,VR_KQ=$KQ,VR_IMAGES=$IMAGES,VR_VARIANT=$VARIANT,VR_CHECKLISTS=$CHECKLISTS" \
      --nodes=1 --ntasks=1 --cpus-per-task=2 --mem=16G --time=02:00:00 \
      --output="$LOG/vine_rag_${TAG}_%j.log" compare40/vine_rag_job.slurm)
 id="${id%%;*}"
