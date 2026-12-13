@@ -32,5 +32,12 @@ echo "code sha256: run_qwen_rag.py $(sha256sum "$REPO/compare40/run_qwen_rag.py"
      "| qwen_local.py $(sha256sum "$REPO/compare40/qwen_local.py" | cut -c1-12)"
 nvidia-smi -L || true
 cd "$REPO"
+# must-have 3: another open writer (WRITER_MODEL_ID and WRITER_REVISION, a pinned snapshot) writes to
+# answers_<V2_WRITER_TAG>_<stem>.jsonl; by default the parser's Qwen writes answers_qwen_<stem>.jsonl
+if [ -n "${WRITER_MODEL_ID:-}" ]; then
+    [ -n "${V2_WRITER_TAG:-}" ] && [ "$V2_WRITER_TAG" != qwen ] \
+        || { echo "STOPPED: another writer needs its own V2_WRITER_TAG (not empty, not qwen)"; exit 1; }
+    echo "writer model: $WRITER_MODEL_ID @ ${WRITER_REVISION:-?} | tag $V2_WRITER_TAG"
+fi
 "$RETR_ENV/bin/python" -u compare40/run_qwen_rag.py --kq "$V2_KQ" --questions "$V2_QUESTIONS" \
-    --tag "qwen_$V2_STEM" --max-images "$V2_IMAGES"
+    --tag "${V2_WRITER_TAG:-qwen}_$V2_STEM" --max-images "$V2_IMAGES" ${V2_WRITER_ONLY:+--only "$V2_WRITER_ONLY"}

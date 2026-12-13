@@ -18,7 +18,8 @@ For each question this stage:
      core.arithmetic_checks, core.citation_checks);
   4. writes the final answer: corrections and additions only where a quote was verified,
      everything else kept and marked (core.assemble).
-The writer and the checker are different models, and the checker is the stronger one.
+The writer and the checker are different models, and the checker is the stronger one
+(except --self-check, which must-have 3 uses on purpose to measure self-verification).
 
 There is always an answer:
   - no draft for a question (the writer failed): the checker model writes one from the
@@ -100,7 +101,7 @@ def read_jsonl(path: Path) -> List[Dict[str, Any]]:
 
 
 def latest_drafts(path: Path, writer: str, kq_name: str, checker: str,
-                  questions: Dict[str, str]) -> Tuple[Dict[str, Dict[str, Any]], str]:
+                  questions: Dict[str, str], self_check: bool = False) -> Tuple[Dict[str, Dict[str, Any]], str]:
     """The writer's answer for each question: its last good record for this evidence file.
 
     `writer` empty: the file must hold good answers from exactly one model, and that model
@@ -122,8 +123,11 @@ def latest_drafts(path: Path, writer: str, kq_name: str, checker: str,
     elif len(models) > 1:
         raise SystemExit(f"STOPPED: the drafts file holds answers from several models {models}: give --writer")
     name = writer or (models[0] if models else "")
-    if name and name == checker:
-        raise SystemExit(f"STOPPED: the drafts were written by the checker model itself ({name})")
+    if name and name == checker and not self_check:
+        raise SystemExit(f"STOPPED: the drafts were written by the checker model itself ({name}); "
+                         f"give --self-check to measure self-verification on purpose")
+    if self_check and name != checker:
+        raise SystemExit(f"STOPPED: --self-check, but the drafts are by {name}, not the checker {checker}")
     out: Dict[str, Dict[str, Any]] = {}
     for r in good:
         out[r["question_id"]] = r
@@ -311,11 +315,39 @@ def check_one(qid: str, question: str, entry: Dict[str, Any], draft: Optional[Di
     by_n = {s["n"]: s for s in statements if s["kind"] == "claim"}
     for r in checked["statements"]:
         r["text"], r["section"] = by_n[r["n"]]["text"], by_n[r["n"]]["section"]
+    # the other policies, from the same reply (no API call): must-have 3. A fault here never
+    # costs the checked answer: the question stays "checked", with the error recorded.
+    policies, ng_counts, policies_error = None, None, ""
+    try:
+        reply = {"statements": got["statements"], "additions": got["additions"]}
+        ng = core.read_reply_noguard(reply, statements, idx)
+        _, ng_clean, ng_counts, ng_corr = core.assemble(text, statements, ng, citations, idx, checker.model,
+                                                        got["failed"], got["why"])
+        # additions only: no correction is applied, so the guard judges the additions against the draft
+        ao = core.read_reply({"statements": [], "additions": got["additions"]}, statements, idx, question)
+        policies = {"guard_full": clean, "guard_corrections_only": corr_only,
+                    "guard_additions_only": core.additions_only(text, statements, ao, idx),
+                    "noguard_full": ng_clean, "noguard_corrections_only": ng_corr,
+                    "noguard_additions_only": core.additions_only(text, statements, ng, idx)}
+    except Exception as e:                                             # noqa: BLE001
+        policies_error = f"{e!r}"[:300]
     return finish(status="checked", final_answer=marked, final_answer_clean=clean,
                   final_answer_corrections_only=corr_only, counts=counts,
+                  policies=policies, noguard_counts=ng_counts, policies_error=policies_error,
                   statements=checked["statements"], unjudged=got["failed"],
                   unjudged_why=got["why"] if got["failed"] else "", additions=checked["additions"],
                   additions_rejected=checked["additions_rejected"], citations=citations)
+
+
+def write_policy_md(path: Path, records: Dict[str, Dict[str, Any]], ids: List[str], policy: str) -> None:
+    """One policy's answers (must-have 3), in the same form as answers_final_clean.md; a question
+    with no policies (not checked, fallback) has its clean answer, as in that file."""
+    view = {}
+    for q in ids:
+        r = records.get(q) or {}
+        p = (r.get("policies") or {}).get(policy)
+        view[q] = {"text": p if p is not None else (r.get("final_answer_clean") or "")}
+    write_md(path, view, ids, "text")
 
 
 def write_md(path: Path, records: Dict[str, Dict[str, Any]], ids: List[str], field: str,
@@ -351,6 +383,8 @@ def main() -> int:
     ap.add_argument("--workers", type=int, default=4)
     ap.add_argument("--no-fallback-writer", action="store_true")
     ap.add_argument("--cache-only", action="store_true", help="replay saved replies only; never call the API")
+    ap.add_argument("--self-check", action="store_true",
+                    help="the checker checks its own model's drafts (self-verification, must-have 3); marked in the manifest")
     ap.add_argument("--max-images", type=int, default=MAX_IMAGES,
                     help=f"pictures shown to the checker, 1 to 20 (default {MAX_IMAGES}): the ones the writer was shown")
     args = ap.parse_args()
@@ -368,7 +402,8 @@ def main() -> int:
     if bad:
         say(f"STOPPED: no VINE evidence with this exact question text for {len(bad)} ids, e.g. {bad[:5]}")
         return 1
-    drafts, writer = latest_drafts(Path(args.drafts), args.writer, kq_path.name, args.checker, questions)
+    drafts, writer = latest_drafts(Path(args.drafts), args.writer, kq_path.name, args.checker, questions,
+                                   args.self_check)
     have = sum(1 for q in ids if q in drafts)
     say(f"questions {len(ids)} | drafts by {writer or '(none)'}: {have} | "
         f"checker {args.checker} (effort {args.effort}, max tokens {args.max_tokens:,}) | workers {args.workers}"
@@ -442,6 +477,8 @@ def main() -> int:
     write_md(out_dir / "answers_final_clean.md", records, every, "final_answer_clean")
     write_md(out_dir / "answers_final_corrections_only.md", records, every, "final_answer_corrections_only")
     write_md(out_dir / "answers_draft.md", records, every, "draft", drafts)
+    for pol in ("guard_additions_only", "noguard_full", "noguard_corrections_only", "noguard_additions_only"):
+        write_policy_md(out_dir / f"answers_policy_{pol}.md", records, every, pol)
     statuses: Dict[str, int] = {}
     by_status: Dict[str, List[str]] = {}
     totals = {"statements": 0, "checked": 0, "checked_image": 0, "corrected": 0, "row_corrections": 0,
@@ -463,6 +500,7 @@ def main() -> int:
                 "questions_sha256": sha(Path(args.questions).read_text()),
                 "drafts_file": str(args.drafts), "writer": writer, "checker": args.checker,
                 "effort": args.effort, "max_tokens": args.max_tokens, "fallback_writer": not args.no_fallback_writer,
+                "self_check": bool(args.self_check),
                 **({"max_images": args.max_images} if args.max_images != MAX_IMAGES else {}),
                 "questions": len(every), "checked_this_run": ids if args.only else "all",
                 "statuses": statuses, "totals": totals,

@@ -39,7 +39,7 @@ echo "code sha256: core.py $(sha256sum "$REPO/vine2/core.py" | cut -c1-12)" \
      "| check.py $(sha256sum "$REPO/vine2/check.py" | cut -c1-12)"
 echo "questions $V2_QUESTIONS | sha256 $(sha256sum "$V2_QUESTIONS" | cut -c1-12)"
 echo "evidence $V2_KQ | sha256 $(sha256sum "$V2_KQ" | cut -c1-12)"
-DRAFTS="$MRAG_BASE_DIR/compare40_runs/vine_rag/answers_qwen_$V2_STEM.jsonl"
+DRAFTS="${V2_DRAFTS:-$MRAG_BASE_DIR/compare40_runs/vine_rag/answers_qwen_$V2_STEM.jsonl}"   # V2_DRAFTS: must-have 3 runs
 if [ -s "$DRAFTS" ]; then
     echo "drafts $DRAFTS | $(wc -l < "$DRAFTS") lines"
 else
@@ -51,8 +51,12 @@ cd "$REPO"
 set +e
 ONLY=()
 [ -z "${V2_ONLY:-}" ] || { ONLY=(--only "$V2_ONLY"); echo "only these questions: $V2_ONLY"; }
+MH3=()                                        # must-have 3: another checker model, or a self-check
+[ -z "${V2_CHECKER:-}" ] || { MH3+=(--checker "$V2_CHECKER"); echo "checker model: $V2_CHECKER"; }
+[ "${V2_SELF:-0}" != 1 ] || { MH3+=(--self-check); echo "self-check: the checker checks its own model's drafts"; }
+[ "${V2_NOFALLBACK:-0}" != 1 ] || { MH3+=(--no-fallback-writer); echo "no fallback writer: a question with no draft stays unanswered"; }
 "$RETR_ENV/bin/python" -u vine2/check.py --kq "$V2_KQ" --questions "$V2_QUESTIONS" \
-    --drafts "$DRAFTS" --tag "$V2_STEM" --max-images "$V2_IMAGES" "${ONLY[@]}"
+    --drafts "$DRAFTS" --tag "${V2_TAG:-$V2_STEM}" --max-images "$V2_IMAGES" "${ONLY[@]}" "${MH3[@]}"
 RC=$?
 set -e
 echo; echo "stage B exit $RC | $(date '+%Y-%m-%d %H:%M:%S')"

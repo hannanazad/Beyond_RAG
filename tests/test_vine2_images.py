@@ -152,8 +152,8 @@ print("5. the writer's server limit: ok")
 # ---- 6. the jobs pass the number on
 A = (ROOT / "vine2" / "answer_job.slurm").read_text()
 B = (ROOT / "vine2" / "check_job.slurm").read_text()
-assert 'V2_IMAGES="${V2_IMAGES:-4}"' in A and '--tag "qwen_$V2_STEM" --max-images "$V2_IMAGES"' in A
-assert 'V2_IMAGES="${V2_IMAGES:-4}"' in B and '--tag "$V2_STEM" --max-images "$V2_IMAGES"' in B
+assert 'V2_IMAGES="${V2_IMAGES:-4}"' in A and '--tag "${V2_WRITER_TAG:-qwen}_$V2_STEM" --max-images "$V2_IMAGES"' in A
+assert 'V2_IMAGES="${V2_IMAGES:-4}"' in B and '--tag "${V2_TAG:-$V2_STEM}" --max-images "$V2_IMAGES"' in B
 print("6. jobs: ok")
 
 # ---- 7. the launcher, with fake Slurm: STEM, job names, exported number, the summary line

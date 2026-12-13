@@ -26,6 +26,8 @@
 # STEM is the question file's name without .json. The same command again does only what is
 # not done yet. The run on VINE's own evidence (vine2_runs/STEM/) is not touched.
 set -euo pipefail
+# must-have 3 variables (vine2/run_mh3_*.sh) never reach these jobs (sbatch --export=ALL)
+unset V2_DRAFTS V2_CHECKER V2_SELF V2_TAG V2_NOFALLBACK V2_WRITER_TAG V2_WRITER_ONLY WRITER_MODEL_ID WRITER_REVISION
 USAGE="usage: bash vine2/run_vine2_visrag_grace.sh ACCOUNT QUESTIONS_FILE [PAGES]"
 [ $# -ge 2 ] && [ $# -le 3 ] || { echo "$USAGE"; exit 1; }
 ACCT="$1"; QFILE="$2"; PAGES="${3:-20}"

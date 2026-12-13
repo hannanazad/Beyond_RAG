@@ -24,6 +24,8 @@
 # STEM is the question file's name without .json. The same command again does only what is
 # not done yet. Runs of different systems may wait in the queue at the same time.
 set -euo pipefail
+# must-have 3 variables (vine2/run_mh3_*.sh) never reach these jobs (sbatch --export=ALL)
+unset V2_DRAFTS V2_CHECKER V2_SELF V2_TAG V2_NOFALLBACK V2_WRITER_TAG V2_WRITER_ONLY WRITER_MODEL_ID WRITER_REVISION
 USAGE="usage: bash vine2/run_vine2_vis_grace.sh ACCOUNT QUESTIONS_FILE m3docrag|vidorag|regionrag [PIECES]"
 [ $# -ge 3 ] && [ $# -le 4 ] || { echo "$USAGE"; exit 1; }
 ACCT="$1"; QFILE="$2"; SYSTEM="$3"; PAGES="${4:-20}"

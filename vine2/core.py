@@ -1274,6 +1274,71 @@ def assemble(answer: str, statements: Sequence[Dict[str, Any]], checked: Dict[st
     return marked, clean.rstrip(), counts, corrections_only
 
 
+def read_reply_noguard(reply: Optional[Dict[str, Any]], statements: Sequence[Dict[str, Any]],
+                       idx: Dict[str, Dict[str, Any]]) -> Dict[str, Any]:
+    """The checker's reply taken at its word: the "no code guard" policy (must-have 3).
+
+    The same reply as `read_reply`, but nothing is verified by code: every CONTRADICTED
+    statement with a correction is corrected, every SUPPORTED one is "checked", and every
+    addition with text is used (only exact repeats are dropped). Used only to measure what the
+    code guard adds; the main answers keep `read_reply`."""
+    claims = {s["n"]: s for s in statements if s["kind"] == "claim"}
+    first: Dict[int, Dict[str, Any]] = {}
+    for r in _as_list((reply or {}).get("statements")):
+        if isinstance(r, dict):
+            m = re.search(r"\d+", str(r.get("n")))
+            if m and int(m.group(0)) in claims and int(m.group(0)) not in first:
+                first[int(m.group(0))] = r
+    results = []
+    for n, s in claims.items():
+        r = first.get(n) or {}
+        verdict = str(r.get("verdict") or "").upper().strip()
+        correction = re.sub(r"\s+", " ", str(r.get("correction") or "")).strip()
+        srcs = _sources(r.get("sources"), idx) if r else []
+        if verdict == "CONTRADICTED" and correction and norm(correction) != norm(s["text"]):
+            outcome = "corrected"
+        elif verdict == "SUPPORTED":
+            outcome = "checked"
+        elif verdict == "NO_CLAIM":
+            outcome = "no_claim"
+        else:
+            outcome = "unconfirmed"
+        results.append({"n": n, "verdict": verdict or None, "outcome": outcome, "sources": srcs,
+                        "correction": correction if outcome == "corrected" else "",
+                        "proposed_correction": correction, "not_applied_because": "",
+                        "reason": str(r.get("reason") or "")[:500]})
+    seen = [norm(s["text"]) for s in claims.values()] + [norm(r["correction"]) for r in results if r["correction"]]
+    additions = []
+    for a in _as_list((reply or {}).get("additions"))[:MAX_ADDITIONS]:
+        if not isinstance(a, dict) or not str(a.get("text") or "").strip():
+            continue
+        text = re.sub(r"\s+", " ", str(a["text"])).strip()
+        if norm(text) in seen:
+            continue
+        seen.append(norm(text))
+        additions.append({"text": text, "sources": _sources(a.get("sources"), idx), "reason": str(a.get("reason") or "")[:500]})
+    return {"statements": results, "additions": additions, "additions_rejected": []}
+
+
+def additions_only(answer: str, statements: Sequence[Dict[str, Any]], checked: Dict[str, Any],
+                   idx: Dict[str, Dict[str, Any]]) -> str:
+    """The draft unchanged, plus the checker's additions (the "completion only" policy): placed
+    as in the clean answer, just before the citation list (or at the end)."""
+    if not checked["additions"]:
+        return answer.rstrip()
+    block = "Additional points from the evidence:\n" + "\n".join(_addition_lines(checked["additions"], idx))
+    cite_heading = next((s for s in statements if s["kind"] == "heading"
+                         and CITATION_SECTIONS.match(s["section"] or "")), None)
+    if cite_heading is not None:
+        at = cite_heading["start"]
+        out = answer[:at].rstrip() + "\n\n" + block + "\n\n" + answer[at:]
+    else:
+        out = answer.rstrip() + "\n\n" + block
+    if "\r\n" in answer:
+        out = out.replace("\r\n", "\n").replace("\n", "\r\n")
+    return out.rstrip()
+
+
 def unchecked(answer: str, reason: str) -> str:
     """The draft as it is, when the checks could not run."""
     return f"{answer.rstrip()}\n\nVerification: not run ({reason}). This answer is unchecked."

@@ -29,6 +29,8 @@
 # STEM is the question file's name without .json. The same command again does only what is
 # not done yet: answered questions are not asked again, saved checker replies are reused.
 set -euo pipefail
+# must-have 3 variables (vine2/run_mh3_*.sh) never reach these jobs (sbatch --export=ALL)
+unset V2_DRAFTS V2_CHECKER V2_SELF V2_TAG V2_NOFALLBACK V2_WRITER_TAG V2_WRITER_ONLY WRITER_MODEL_ID WRITER_REVISION
 USAGE="usage: bash vine2/run_vine2_grace.sh ACCOUNT QUESTIONS_FILE [GPUS [MAX_IMAGES]]"
 KQ_FILE_NAME="kq_r4299665_s0c3805.json"          # full VINE's evidence file, and no other
 [ $# -ge 2 ] && [ $# -le 4 ] || { echo "$USAGE"; exit 1; }

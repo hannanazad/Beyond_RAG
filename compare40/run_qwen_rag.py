@@ -81,8 +81,11 @@ def hprc_constant(name: str) -> str:
     return m.group(1)
 
 
-MODEL_ID = hprc_constant("MODEL_ID")
-REVISION = hprc_constant("REVISION")
+# must-have 3: another (weaker) open writer, chosen by the job; by default the parser's own model
+MODEL_ID = os.environ.get("WRITER_MODEL_ID") or hprc_constant("MODEL_ID")
+REVISION = os.environ.get("WRITER_REVISION") or hprc_constant("REVISION")
+assert bool(os.environ.get("WRITER_MODEL_ID")) == bool(os.environ.get("WRITER_REVISION")), \
+    "set WRITER_MODEL_ID and WRITER_REVISION together (a pinned snapshot)"
 VLLM_VERSION = hprc_constant("VLLM_VERSION")
 PIN_DIR = REPO / "hprc" / "pin_tuning"
 

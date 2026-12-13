@@ -70,10 +70,10 @@ __all__ = ["make_ask_anthropic", "cost_usd", "NotInCache", "PRICES_PER_MTOK",
 API_URL = "https://api.anthropic.com/v1/messages"
 API_VERSION = "2023-06-01"
 # Base price per million tokens (input, output), from the model's page.
-PRICES_PER_MTOK = {"claude-sonnet-5-5": (2.0, 10.0)}
+PRICES_PER_MTOK = {"claude-sonnet-5-5": (2.0, 10.0), "claude-opus-5-5": (4.0, 20.0)}
 # Prompt caching, per million tokens: 5-minute cache writes and cache reads
 # (platform.claude.com/docs/en/about-claude/pricing, checked 9 Oct 2026).
-CACHE_PRICES_PER_MTOK = {"claude-sonnet-5-5": (2.5, 0.10)}
+CACHE_PRICES_PER_MTOK = {"claude-sonnet-5-5": (2.5, 0.10), "claude-opus-5-5": (5.0, 0.20)}
 LIMIT_NOTE = ("The lookup limit for this claim is reached: no more lookups. Reply now with "
               "the JSON object only, using what you have read. If what you have read does "
               "not settle the claim, the status is UNKNOWN.")
